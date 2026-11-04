@@ -9,6 +9,18 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.inputmethod.InputMethodManager
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
+import androidx.compose.ui.composed
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -413,7 +425,7 @@ fun TerminalScreen(nav: Nav, sessionId: Int) {
         }
 
         if (prefs.extraKeys && !searching) {
-            val onKey = { key: Key -> view?.let { sendKey(it, key, modifiers) }; Unit }
+            val onKey = { key: Key, held: Boolean -> view?.let { sendKey(it, key, modifiers, held) }; Unit }
             if (prefs.twoRowKeys) {
                 val pages = remember(prefs.extraKeyTop, prefs.extraKeyBottom, prefs.extraKeyTop2, prefs.extraKeyBottom2) {
                     listOf(prefs.extraKeyTop to prefs.extraKeyBottom, prefs.extraKeyTop2 to prefs.extraKeyBottom2)
@@ -625,7 +637,7 @@ private fun ForwardsDialog(session: Session, onDismiss: () -> Unit, onAdd: () ->
 }
 
 @Composable
-private fun ExtraKeyPages(pages: List<Pair<List<Key>, List<Key>>>, modifiers: Modifiers, onKey: (Key) -> Unit) {
+private fun ExtraKeyPages(pages: List<Pair<List<Key>, List<Key>>>, modifiers: Modifiers, onKey: (Key, Boolean) -> Unit) {
     // Pages of two rows, swiped sideways.
     val pager = androidx.compose.foundation.pager.rememberPagerState { pages.size }
     Box(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainer).padding(vertical = 2.dp)) {
@@ -640,7 +652,7 @@ private fun ExtraKeyPages(pages: List<Pair<List<Key>, List<Key>>>, modifiers: Mo
 }
 
 @Composable
-private fun ExtraKeyRow(keys: List<Key>, modifiers: Modifiers, onKey: (Key) -> Unit, fill: Boolean = false) {
+private fun ExtraKeyRow(keys: List<Key>, modifiers: Modifiers, onKey: (Key, Boolean) -> Unit, fill: Boolean = false) {
     // Keys drawn as small square caps; a held Ctrl or Alt lights up lime, and a locked one is underlined.
     // With fill, the keys share the width equally and don't scroll, so two rows line up in columns.
     val shape = MaterialTheme.shapes.extraSmall
@@ -661,18 +673,20 @@ private fun ExtraKeyRow(keys: List<Key>, modifiers: Modifiers, onKey: (Key) -> U
                     .height(34.dp)
                     .background(if (on) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHigh, shape)
                     .border(1.dp, if (on) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant, shape)
-                    .combinedClickableCompat(
-                        onClick = {
-                            when (k) {
-                                Key.Ctrl -> { modifiers.ctrl = !modifiers.ctrl; modifiers.ctrlLock = false }
-                                Key.Alt -> { modifiers.alt = !modifiers.alt; modifiers.altLock = false }
-                                else -> onKey(k)
-                            }
-                        },
-                        onLongClick = when (k) {
-                            Key.Ctrl -> { { modifiers.ctrl = true; modifiers.ctrlLock = true } }
-                            Key.Alt -> { { modifiers.alt = true; modifiers.altLock = true } }
-                            else -> null
+                    .then(
+                        when (k) {
+                            Key.Ctrl -> Modifier.combinedClickableCompat(
+                                onClick = { modifiers.ctrl = !modifiers.ctrl; modifiers.ctrlLock = false },
+                                onLongClick = { modifiers.ctrl = true; modifiers.ctrlLock = true },
+                            )
+                            Key.Alt -> Modifier.combinedClickableCompat(
+                                onClick = { modifiers.alt = !modifiers.alt; modifiers.altLock = false },
+                                onLongClick = { modifiers.alt = true; modifiers.altLock = true },
+                            )
+                            else -> Modifier.repeatingKey(
+                                onKey = { held -> onKey(k, held) },
+                                onRelease = { modifiers.used() },
+                            )
                         },
                     )
                     .padding(horizontal = if (fill) 2.dp else 9.dp),
@@ -693,7 +707,8 @@ private fun ExtraKeyRow(keys: List<Key>, modifiers: Modifiers, onKey: (Key) -> U
     }
 }
 
-private fun sendKey(view: TerminalView, key: Key, modifiers: Modifiers) {
+/** Sends a key from the extra keys row. While held, Ctrl and Alt stay on until the key is let go. */
+private fun sendKey(view: TerminalView, key: Key, modifiers: Modifiers, held: Boolean = false) {
     val session = view.currentSession ?: return
     when (key) {
         is Key.Code -> {
@@ -705,7 +720,45 @@ private fun sendKey(view: TerminalView, key: Key, modifiers: Modifiers) {
         is Key.Text -> for (ch in key.text) view.inputCodePoint(ch.code, modifiers.ctrl, modifiers.alt)
         else -> {}
     }
-    if (session.isRunning) modifiers.used()
+    if (session.isRunning && !held) modifiers.used()
+}
+
+/**
+ * A tap sends once on release. Held, it repeats after 400 ms, starting at 12 a second and speeding up to 40.
+ * A swipe that the pager takes cancels it. [onRelease] runs after a hold that repeated.
+ */
+private fun Modifier.repeatingKey(onKey: (held: Boolean) -> Unit, onRelease: () -> Unit): Modifier = composed {
+    val send by androidx.compose.runtime.rememberUpdatedState(onKey)
+    val release by androidx.compose.runtime.rememberUpdatedState(onRelease)
+    var pressed by remember { mutableStateOf(false) }
+    val pressedColour = MaterialTheme.colorScheme.outlineVariant
+    this
+        .then(if (pressed) Modifier.background(pressedColour, MaterialTheme.shapes.extraSmall) else Modifier)
+        .semantics { role = Role.Button; onClick { send(false); true } }
+        .pointerInput(Unit) {
+            coroutineScope {
+                awaitEachGesture {
+                    awaitFirstDown()
+                    pressed = true
+                    var repeats = 0
+                    val job = launch {
+                        delay(400)
+                        var gap = 80L
+                        while (true) {
+                            send(true)
+                            repeats++
+                            delay(gap)
+                            gap = (gap * 0.9).toLong().coerceAtLeast(25)
+                        }
+                    }
+                    val up = waitForUpOrCancellation()
+                    job.cancel()
+                    pressed = false
+                    if (repeats > 0) release()
+                    else if (up != null) { up.consume(); send(false) }
+                }
+            }
+        }
 }
 
 enum class Shortcut { FIND, NEXT, PREVIOUS }
