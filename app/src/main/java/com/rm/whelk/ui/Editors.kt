@@ -53,7 +53,9 @@ import com.rm.whelk.core.KeyKind
 import com.rm.whelk.core.Keys
 import com.rm.whelk.core.PortForward
 import com.rm.whelk.core.Snippet
+import com.rm.whelk.core.isLoopback
 import com.rm.whelk.core.now
+import com.rm.whelk.core.savedOver
 import com.rm.whelk.data.Store
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -146,7 +148,7 @@ fun EditConnectionScreen(nav: Nav, id: String?) {
             deviceName = if (type == ConnectionType.SERIAL || type == ConnectionType.BLUETOOTH) deviceName else "",
             updated = now(),
         )
-        Store.update { it.put(c) }
+        Store.update { it.put(c.savedOver(original)) }
         nav.back()
     }
 
@@ -282,6 +284,8 @@ fun EditIdentityScreen(nav: Nav, id: String?) {
     var makingSk by remember { mutableStateOf(false) }
     var keyError by remember { mutableStateOf<String?>(null) }
     var generating by remember { mutableStateOf(false) }
+    var checking by remember { mutableStateOf(false) }
+    val busy = generating || checking
     var chooseKind by remember { mutableStateOf(false) }
     var deleting by remember { mutableStateOf(false) }
     var pasting by remember { mutableStateOf(false) }
@@ -289,51 +293,55 @@ fun EditIdentityScreen(nav: Nav, id: String?) {
 
     fun comment() = username.ifEmpty { "whelk" } + "@whelk"
 
+    /** Works out the public line away from the main thread, as a passphrase can take seconds to check. */
+    fun readKey(key: String, then: (Result<String>) -> Unit) {
+        val pass = keyPassphrase()
+        val comment = comment()
+        checking = true
+        scope.launch {
+            val line = withContext(Dispatchers.Default) { runCatching { Keys.publicLineFor(key, pass, comment) } }
+            checking = false
+            then(line)
+        }
+    }
+
     fun takeKey(text: String) {
         val key = text.trim() + "\n"
-        try {
-            publicKey = Keys.publicLineFor(key, keyPassphrase(), comment())
-            privateKey = key
-            dropUnsavedHardwareKey()
-            keyError = null
-        } catch (e: Exception) {
-            if (Keys.isEncrypted(key) && keyPassphrase() == null) {
+        val hadPassphrase = keyPassphrase() != null
+        readKey(key) { read ->
+            read.onSuccess {
+                publicKey = it
                 privateKey = key
-                publicKey = ""
-                keyError = "Needs its passphrase"
-            } else {
-                keyError = e.message ?: "Not a key Whelk can read"
+                dropUnsavedHardwareKey()
+                keyError = null
+            }.onFailure {
+                if (Keys.isEncrypted(key) && !hadPassphrase) {
+                    privateKey = key
+                    publicKey = ""
+                    keyError = "Needs its passphrase"
+                } else {
+                    keyError = it.message ?: "Not a key Whelk can read"
+                }
             }
         }
     }
 
     val importKey = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
-            val text = runCatching { context.contentResolver.openInputStream(uri)!!.use { it.readBytes().toString(Charsets.UTF_8) } }.getOrNull()
-            if (text == null || text.length > 64_000) keyError = "Can't read that file" else takeKey(text)
+            val text = runCatching { context.contentResolver.openInputStream(uri)!!.use { Keys.readText(it) } }.getOrNull()
+            if (text == null) keyError = "Can't read that file" else takeKey(text)
         }
     }
 
     val importCert = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
-            val text = runCatching { context.contentResolver.openInputStream(uri)!!.use { it.readBytes().toString(Charsets.UTF_8) } }.getOrNull()
-            if (text == null || text.length > 64_000) keyError = "Can't read that file"
+            val text = runCatching { context.contentResolver.openInputStream(uri)!!.use { Keys.readText(it) } }.getOrNull()
+            if (text == null) keyError = "Can't read that file"
             else takeCertificate(text)?.let { keyError = it } ?: run { certificate = text.trim(); keyError = null }
         }
     }
 
-    fun save() {
-        if (privateKey.isNotBlank() && publicKey.isBlank()) {
-            // Check the passphrase now rather than at connect time.
-            try {
-                publicKey = Keys.publicLineFor(privateKey, keyPassphrase(), comment())
-            } catch (e: Exception) {
-                if (keyPassphrase() != null) {
-                    keyError = "Wrong passphrase"
-                    return
-                }
-            }
-        }
+    fun store() {
         val i = original.copy(
             name = name.trim(),
             username = username.trim(),
@@ -346,9 +354,22 @@ fun EditIdentityScreen(nav: Nav, id: String?) {
             certificate = certificate.trim().ifEmpty { null }.takeIf { privateKey.isNotBlank() },
             updated = now(),
         )
-        Store.update { it.put(i) }
+        Store.update { it.put(i.savedOver(original)) }
         original.hardwareKey?.takeIf { it != hardwareKey }?.let { com.rm.whelk.session.HardwareKeys.delete(it) }
         nav.back()
+    }
+
+    fun save() {
+        if (checking) return
+        // Check the passphrase now rather than at connect time.
+        if (privateKey.isNotBlank() && publicKey.isBlank() && keyPassphrase() != null) {
+            readKey(privateKey) { read ->
+                read.onSuccess { publicKey = it; store() }
+                    .onFailure { keyError = if (it is Keys.UnusableKey) it.message else "Wrong passphrase" }
+            }
+        } else {
+            store()
+        }
     }
 
     fun makePhoneKey() {
@@ -401,15 +422,15 @@ fun EditIdentityScreen(nav: Nav, id: String?) {
             SecretField("Key passphrase", passphrase, { passphrase = it; keyError = null }, saved = passphraseSaved, onRemove = { passphraseSaved = false })
         }
         keyError?.let { Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(vertical = 4.dp)) }
-        if (generating) {
-            Row(Modifier.padding(8.dp)) { CircularProgressIndicator(Modifier.size(24.dp)); Gap(); Text("Making a key…") }
+        if (busy) {
+            Row(Modifier.padding(8.dp)) { CircularProgressIndicator(Modifier.size(24.dp)); Gap(); Text(if (checking) "Reading the key…" else "Making a key…") }
         }
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(shape = MaterialTheme.shapes.small, onClick = { chooseKind = true }, enabled = !generating) { Text("Generate") }
-            OutlinedButton(shape = MaterialTheme.shapes.small, onClick = ::makePhoneKey, enabled = !generating) { Text("Phone key") }
-            OutlinedButton(shape = MaterialTheme.shapes.small, onClick = { makingSk = true }, enabled = !generating) { Text("Security key") }
-            OutlinedButton(shape = MaterialTheme.shapes.small, onClick = { importKey.launch(arrayOf("*/*")) }) { Text("Import file") }
-            OutlinedButton(shape = MaterialTheme.shapes.small, onClick = { pasting = true }) { Text("Paste") }
+            OutlinedButton(shape = MaterialTheme.shapes.small, onClick = { chooseKind = true }, enabled = !busy) { Text("Generate") }
+            OutlinedButton(shape = MaterialTheme.shapes.small, onClick = ::makePhoneKey, enabled = !busy) { Text("Phone key") }
+            OutlinedButton(shape = MaterialTheme.shapes.small, onClick = { makingSk = true }, enabled = !busy) { Text("Security key") }
+            OutlinedButton(shape = MaterialTheme.shapes.small, onClick = { importKey.launch(arrayOf("*/*")) }, enabled = !busy) { Text("Import file") }
+            OutlinedButton(shape = MaterialTheme.shapes.small, onClick = { pasting = true }, enabled = !busy) { Text("Paste") }
             if (publicKey.isNotBlank()) {
                 OutlinedButton(shape = MaterialTheme.shapes.small, onClick = {
                     context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Public key", publicKey))
@@ -633,6 +654,8 @@ fun EditForwardScreen(nav: Nav, id: String?, connectionId: String?) {
         }
         Section(if (kind == ForwardKind.REMOTE) "Listen on the server" else "Listen on this device")
         Field("Address", bindHost, { bindHost = it })
+        // An empty address is saved as 127.0.0.1.
+        if (kind != ForwardKind.REMOTE && bindHost.isNotBlank() && !isLoopback(bindHost)) Note("Others on the network can use this forward")
         Field("Port", bindPort, { bindPort = it.filter(Char::isDigit) }, number = true)
         if (kind != ForwardKind.DYNAMIC) {
             Section(if (kind == ForwardKind.REMOTE) "Connect to, from here" else "Connect to, from the server")

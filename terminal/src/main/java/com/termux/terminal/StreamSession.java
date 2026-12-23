@@ -1,8 +1,8 @@
 package com.termux.terminal;
 
-import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * A session on a pair of streams, such as an SSH shell channel or a Telnet socket. The subclass
@@ -45,7 +45,10 @@ public abstract class StreamSession extends TerminalSession {
         return "\r\n[" + (m == null ? error.getClass().getSimpleName() : m) + "]";
     }
 
-    /** Called on the reader thread once the streams are done with, to free anything left. */
+    /**
+     * Called once the streams are done with, to close them and free anything left. Can be called twice,
+     * from the reader and writer threads.
+     */
     protected void onClosed() {
     }
 
@@ -65,6 +68,8 @@ public abstract class StreamSession extends TerminalSession {
                     finished(closedMessage(e));
                     return;
                 }
+                final Thread reader = this;
+                final AtomicReference<Exception> writeError = new AtomicReference<>();
                 Thread writer = new Thread("StreamSessionWriter") {
                     @Override
                     public void run() {
@@ -76,8 +81,16 @@ public abstract class StreamSession extends TerminalSession {
                                 streams.out.write(buffer, 0, n);
                                 streams.out.flush();
                             }
-                        } catch (IOException e) {
-                            // The reader sees the stream close and finishes the session.
+                        } catch (Exception e) {
+                            // If the far end hung up, the reader is about to finish by itself. If not,
+                            // closing makes it, so the session doesn't stay open without taking input.
+                            try {
+                                reader.join(1000);
+                            } catch (InterruptedException ignored) {
+                            }
+                            if (!reader.isAlive()) return;
+                            writeError.set(e);
+                            onClosed();
                         }
                     }
                 };
@@ -93,6 +106,7 @@ public abstract class StreamSession extends TerminalSession {
                 } catch (Exception e) {
                     error = e;
                 }
+                if (writeError.get() != null) error = writeError.get();
                 mEndedWithError = error != null;
                 mError = error;
                 onClosed();

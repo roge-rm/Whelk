@@ -7,6 +7,7 @@ import java.util.Arrays;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.Stack;
+import java.util.regex.Pattern;
 
 /**
  * Renders text into a screen. Contains all the terminal-specific knowledge and state. Emulates a subset of the X Window
@@ -2007,6 +2008,13 @@ public final class TerminalEmulator {
         }
     }
 
+    /**
+     * Whelk: ConEmu's OSC 9 codes by the arguments each takes: sleep, progress, the ones with none
+     * or a number, and the ones with text. Text after a space, as in "3; builds done", is a message.
+     */
+    private static final Pattern CONEMU_OSC_9 = Pattern.compile(
+        "1;\\d+|4;[0-4](;\\d*)?|5|10(;\\d)?|12|(2|3|6|7|8|9|11);(?! ).*", Pattern.DOTALL);
+
     /** An Operating System Controls (OSC) Set Text Parameters. May come here from BEL or ST. */
     private void doOscSetTextParameters(String bellOrStringTerminator) {
         int value = -1;
@@ -2101,8 +2109,8 @@ public final class TerminalEmulator {
                     }
                 }
                 break;
-            case 9: // Whelk: iTerm2's "9;message" desktop notification. ConEmu uses 9;n;... for other things.
-                if (!textParameter.matches("^\\d+;.*")) mSession.onNotify("", textParameter);
+            case 9: // Whelk: iTerm2's "9;message" desktop notification. ConEmu uses 9;1 to 9;12 for other things.
+                if (!CONEMU_OSC_9.matcher(textParameter).matches()) mSession.onNotify("", textParameter);
                 break;
             case 777: // Whelk: rxvt's "777;notify;title;body" desktop notification.
                 if (textParameter.startsWith("notify;")) {

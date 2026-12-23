@@ -6,6 +6,7 @@ import net.schmizz.sshj.common.KeyType
 import net.schmizz.sshj.common.SSHPacket
 import net.schmizz.sshj.connection.Connection
 import net.schmizz.sshj.connection.channel.AbstractChannel
+import net.schmizz.sshj.connection.channel.OpenFailException
 import net.schmizz.sshj.connection.channel.forwarded.AbstractForwardedChannel
 import net.schmizz.sshj.connection.channel.forwarded.AbstractForwardedChannelOpener
 import net.schmizz.sshj.connection.channel.direct.Session
@@ -14,6 +15,7 @@ import java.io.EOFException
 import java.io.IOException
 import java.security.PrivateKey
 import java.security.PublicKey
+import java.util.concurrent.atomic.AtomicInteger
 
 /** A key the agent can sign with. [blob] is the public key or certificate in SSH wire format. */
 class AgentKey(val blob: ByteArray, val comment: String, val privateKey: PrivateKey, val publicKey: PublicKey)
@@ -104,28 +106,43 @@ class AgentProtocol(private val keys: AgentKeys) {
     }
 }
 
-/** Takes the agent channels the server opens back to us, and serves the agent protocol on each. */
+/**
+ * Takes the agent channels the server opens back to us, and serves the agent protocol on each. Each
+ * has a thread until the server closes it, so no more than [MAX_OPEN] are open at once.
+ */
 class AgentForwarder(conn: Connection, private val keys: AgentKeys) : AbstractForwardedChannelOpener(TYPE, conn) {
+
+    private val open = AtomicInteger()
 
     private class AgentChannel(conn: Connection, recipient: Int, winSize: Long, maxPacket: Long) :
         AbstractForwardedChannel(conn, TYPE, recipient, winSize, maxPacket, "", 0)
 
     override fun handleOpen(buf: SSHPacket) {
         val channel = AgentChannel(conn, buf.readUInt32AsInt(), buf.readUInt32(), buf.readUInt32())
+        if (open.incrementAndGet() > MAX_OPEN) {
+            open.decrementAndGet()
+            channel.reject(OpenFailException.Reason.RESOURCE_SHORTAGE, "Too many agent channels")
+            return
+        }
         callListener({ c ->
-            c.confirm()
             try {
-                AgentProtocol(keys).serve(c.inputStream, c.outputStream)
-            } catch (e: IOException) {
-                // The server closed it.
+                c.confirm()
+                try {
+                    AgentProtocol(keys).serve(c.inputStream, c.outputStream)
+                } catch (e: IOException) {
+                    // The server closed it.
+                } finally {
+                    runCatching { c.close() }
+                }
             } finally {
-                runCatching { c.close() }
+                open.decrementAndGet()
             }
         }, channel)
     }
 
     companion object {
         const val TYPE = "auth-agent@openssh.com"
+        const val MAX_OPEN = 16
 
         /** Asks the server to forward the agent for this session. sshj keeps channel requests to itself. */
         fun request(session: Session) {

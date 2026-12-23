@@ -15,7 +15,8 @@ import kotlin.concurrent.thread
  * isn't there yet, so it asks for the password if none is saved.
  */
 object KeyCopy {
-    private val nextPromptId = AtomicInteger(5000)
+    /** Well apart from the file browser's, as an id can't be used again. */
+    private val nextPromptId = AtomicInteger(1_000_000)
 
     /** The key line to install for [connection], or null if its identity has none. */
     fun keyFor(connection: Connection): String? =
@@ -34,7 +35,7 @@ object KeyCopy {
                 val target = SshTarget.from(Store.vault.value, connection) ?: throw IllegalStateException("The jump hosts go round in a loop")
                 com.rm.whelk.data.TeamReview.confirm(promptId, connection, Store.vault.value)
                 val withoutKey = target.copy(privateKey = null, passphrase = null, certificate = null, hardwareKey = null)
-                SshConnection(withoutKey, SessionPrompter(promptId) {}, Store.hostKeys, null, SecurityKey.Signer(promptId), HardwareKeys::provider).use { c ->
+                SshConnection(withoutKey, SessionPrompter(promptId) {}, Store.hostKeys, null, SecurityKey.Signer(promptId), { HardwareKeys.provider(it, promptId) }).use { c ->
                     c.connect()
                     val out = c.exec(KeyInstall.command(line))
                     when {

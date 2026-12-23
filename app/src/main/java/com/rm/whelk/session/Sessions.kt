@@ -5,6 +5,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
 import com.rm.whelk.core.Connection
@@ -17,6 +18,7 @@ import com.rm.whelk.data.RemoteClipboard
 import com.rm.whelk.data.Settings
 import kotlin.concurrent.thread
 import com.rm.whelk.data.Store
+import com.rm.whelk.data.TeamReview
 import com.rm.whelk.ui.TerminalThemes
 import com.rm.whelk.widget.ForwardWidget
 import com.termux.terminal.TerminalSession
@@ -62,6 +64,12 @@ class Session(
     internal var reconnectTries = 0
     /** When the last program notification showed as a toast, to space them out. */
     @Volatile internal var lastToast = 0L
+    /** A question about copying to the clipboard is showing or waiting. */
+    internal val clipboardAsking = java.util.concurrent.atomic.AtomicBoolean()
+    /** Until when, in elapsed time, not to ask about the clipboard after a refusal. */
+    @Volatile internal var clipboardQuietUntil = 0L
+    /** Times the user refused the forwarded agent, kept across reconnects. */
+    @Volatile internal var agentRefusals = 0
     /** "Reconnecting in 5 s" and the like, while waiting to reconnect. */
     val reconnecting = MutableStateFlow<String?>(null)
 
@@ -69,6 +77,9 @@ class Session(
         val c = ssh ?: return
         Sessions.io.execute {
             try {
+                // The team may have changed it since the session opened.
+                val vault = Store.vault.value
+                vault.connection(f.connectionId)?.let { TeamReview.confirm(id, it, vault) }
                 val handle = when (f.kind) {
                     ForwardKind.LOCAL -> c.localForward(f.bindHost, f.bindPort, f.destHost, f.destPort)
                     ForwardKind.REMOTE -> c.remoteForward(f.bindHost, f.bindPort, f.destHost, f.destPort)
@@ -93,7 +104,8 @@ class Session(
     internal fun stopAllForwards() {
         val all = forwards.value.values.toList()
         forwards.value = emptyMap()
-        all.forEach { runCatching { it.close() } }
+        // Off the main thread, as closing a remote forward tells the server.
+        Sessions.io.execute { all.forEach { runCatching { it.close() } } }
         if (all.isNotEmpty()) Sessions.forwardsChanged()
     }
 
@@ -219,7 +231,6 @@ object Sessions {
         Reconnect.cancel(session)
         typingTogether.update { it - session.id }
         Prompts.cancel(session.id)
-        SecurityKey.cancel(session.id)
         session.stopAllForwards()
         if (session.terminal.isRunning) session.terminal.finishIfRunning()
         state.update { it - session }
@@ -239,8 +250,10 @@ object Sessions {
         Reconnect.cancel(session)
         val before = session.terminal.emulator?.screen?.transcriptTextWithoutJoinedLines
         val fresh = open(context, session.connection, session.autoForwards.toSet(), background = true, startLog = session.watch.logging == null)
-        if (!before.isNullOrBlank()) fresh.terminal.feed(before.replace("\n", "\r\n") + "\r\n")
+        if (!before.isNullOrBlank()) fresh.terminal.show(before.replace("\n", "\r\n") + "\r\n")
         fresh.reconnectTries = session.reconnectTries
+        fresh.clipboardQuietUntil = session.clipboardQuietUntil
+        fresh.agentRefusals = session.agentRefusals
         fresh.notifyActivity.value = session.notifyActivity.value
         fresh.notifyQuiet.value = session.notifyQuiet.value
         fresh.watch.adoptLog(session.watch)
@@ -252,6 +265,7 @@ object Sessions {
             if (i < 0) list else without.toMutableList().also { it[i] = fresh }
         }
         session.stopAllForwards()
+        Prompts.cancel(session.id)
         SessionService.update(appContext)
         return fresh
     }
@@ -271,28 +285,25 @@ object Sessions {
 
     /**
      * Cleans text and pastes it, bracketed if the program asked for that. Several lines into a
-     * program that didn't ask for bracketing would each run, so that asks first.
+     * program that didn't ask for bracketing would each run, so that asks first. With several
+     * sessions typing together, one such program is enough to ask.
      */
     fun paste(session: TerminalSession, raw: String) {
         val text = Paste.clean(raw, Settings.value.straightenPaste)
         if (text.isEmpty()) return
         val lines = text.count { it == '\n' } + 1
         val s = of(session)
-        if (lines > 1 && s != null && Settings.value.askMultilinePaste && session.emulator?.isBracketedPasteMode == false) {
+        val together = typingTogether.value
+        val targets = if (s == null || s.id !in together) listOf(session)
+        else listOf(session) + state.value.filter { it.id != s.id && it.id in together && it.terminal.isRunning }.map { it.terminal }
+        if (lines > 1 && s != null && Settings.value.askMultilinePaste && targets.any { it.emulator?.isBracketedPasteMode == false }) {
             thread(name = "PasteAsk") {
                 val ok = Prompts.ask(Ask.Confirm(s.id, "Paste $lines lines?", "Each line runs as soon as it's pasted.", "Paste", "Cancel")) == "yes"
-                if (ok) main.post { pasteNow(session, text) }
+                if (ok) main.post { targets.forEach { it.emulator?.paste(text) } }
             }
             return
         }
-        pasteNow(session, text)
-    }
-
-    private fun pasteNow(session: TerminalSession, text: String) {
-        session.emulator?.paste(text)
-        val s = of(session) ?: return
-        val together = typingTogether.value
-        if (s.id in together) for (other in state.value) if (other.id != s.id && other.id in together) other.terminal.emulator?.paste(text)
+        targets.forEach { it.emulator?.paste(text) }
     }
 
     private fun localShell(context: Context, rows: Int): TerminalSession {
@@ -319,6 +330,8 @@ object Sessions {
 
         override fun onSessionFinished(finishedSession: TerminalSession) {
             val s = of(finishedSession) ?: return
+            // A login that timed out or was dropped leaves its question showing.
+            if (s.state.value == SessionState.CONNECTING) Prompts.cancel(s.id)
             s.state.value = SessionState.CLOSED
             s.stopAllForwards()
             changed()
@@ -363,10 +376,19 @@ object Sessions {
             when (Settings.value.remoteClipboard) {
                 RemoteClipboard.OFF -> return
                 RemoteClipboard.ALLOW -> onCopyTextToClipboard(session, text)
-                RemoteClipboard.ASK -> thread(name = "ClipboardAsk") {
-                    val shown = text.take(200).let { if (text.length > 200) "$it…" else it }
-                    val ok = Prompts.ask(Ask.Confirm(s.id, "Copy to the clipboard?", "${s.title} wants to copy this:\n\n$shown", "Copy")) == "yes"
-                    if (ok) main.post { onCopyTextToClipboard(session, text) }
+                // One question at a time per session. Text that comes while it's waiting is dropped, so
+                // what's copied is what the question shows, all of it.
+                RemoteClipboard.ASK -> {
+                    if (SystemClock.elapsedRealtime() < s.clipboardQuietUntil || !s.clipboardAsking.compareAndSet(false, true)) return
+                    io.execute {
+                        try {
+                            val ok = Prompts.ask(Ask.Confirm(s.id, "Copy to the clipboard?", "${s.title} wants to copy this:\n\n$text", "Copy")) == "yes"
+                            if (ok) main.post { onCopyTextToClipboard(session, text) }
+                            else s.clipboardQuietUntil = SystemClock.elapsedRealtime() + 10_000
+                        } finally {
+                            s.clipboardAsking.set(false)
+                        }
+                    }
                 }
             }
         }

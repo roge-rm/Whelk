@@ -31,7 +31,7 @@ public abstract class TerminalSession extends TerminalOutput {
     /** Output from the far end, written by a reader thread and read on the main thread. */
     final ByteQueue mProcessToTerminalIOQueue = new ByteQueue(64 * 1024);
     /** Input from the user, written on the main thread and read by the subclass's writer thread. */
-    final ByteQueue mTerminalToProcessIOQueue = new ByteQueue(4096);
+    final InputQueue mTerminalToProcessIOQueue = new InputQueue();
     /** Buffer to write translate code points into utf8 before writing to mTerminalToProcessIOQueue */
     private final byte[] mUtf8InputBuffer = new byte[5];
 
@@ -46,7 +46,7 @@ public abstract class TerminalSession extends TerminalOutput {
     private boolean mFinishShown;
     private volatile boolean mFinished;
 
-    final Handler mMainThreadHandler = new MainThreadHandler();
+    final MainThreadHandler mMainThreadHandler = new MainThreadHandler();
 
     private final Integer mTranscriptRows;
 
@@ -143,7 +143,19 @@ public abstract class TerminalSession extends TerminalOutput {
         return true;
     }
 
-    /** Show text in the terminal as if the far end sent it. Safe from any thread. */
+    /**
+     * Show text of any length at once, without telling the output listener. Main thread only, where
+     * {@link #feed} could wait forever for this thread to make room.
+     */
+    public final void show(String text) {
+        if (mEmulator == null) return;
+        mMainThreadHandler.drain();
+        byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
+        mEmulator.append(bytes, bytes.length);
+        notifyScreenUpdate();
+    }
+
+    /** Show text in the terminal as if the far end sent it. Not for the main thread, as it can wait for it. */
     public final void feed(String text) {
         byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
         feed(bytes, 0, bytes.length);
@@ -151,7 +163,7 @@ public abstract class TerminalSession extends TerminalOutput {
 
     /** Block for user input to send to the far end. Returns -1 once the session has finished. */
     protected final int readInput(byte[] buffer) {
-        return mTerminalToProcessIOQueue.read(buffer, true);
+        return mTerminalToProcessIOQueue.read(buffer);
     }
 
     /**
@@ -277,8 +289,8 @@ public abstract class TerminalSession extends TerminalOutput {
             super(Looper.getMainLooper());
         }
 
-        @Override
-        public void handleMessage(Message msg) {
+        /** Passes waiting output to the emulator. Returns whether there was any. */
+        boolean drain() {
             int bytesRead;
             boolean any = false;
             // Output that comes before the view has sized the emulator waits in the queue.
@@ -286,7 +298,12 @@ public abstract class TerminalSession extends TerminalOutput {
                 mEmulator.append(mReceiveBuffer, bytesRead);
                 any = true;
             }
-            if (any) notifyScreenUpdate();
+            return any;
+        }
+
+        @Override
+        public void handleMessage(Message msg) {
+            if (drain()) notifyScreenUpdate();
 
             if (msg.what == MSG_FINISHED) {
                 mTerminalToProcessIOQueue.close();

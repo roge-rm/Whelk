@@ -8,6 +8,7 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.security.keystore.StrongBoxUnavailableException
 import android.security.keystore.UserNotAuthenticatedException
+import com.rm.whelk.core.CancelledException
 import com.rm.whelk.core.Keys
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -27,6 +28,8 @@ import java.util.UUID
 /** Asks the user to unlock before a key in the phone's hardware signs. The main screen shows it. */
 class UnlockRequest(val title: String) {
     internal val done = CompletableDeferred<Boolean>()
+    /** The session closed while the prompt was up. */
+    @Volatile internal var closed = false
 }
 
 /**
@@ -92,15 +95,15 @@ object HardwareKeys {
         return alias to line
     }
 
-    /** sshj's view of the key. Asks to unlock, if needed, when it's about to sign. */
-    fun provider(alias: String): KeyProvider {
+    /** sshj's view of the key for [sessionId]. Asks to unlock, if needed, when it's about to sign. */
+    fun provider(alias: String, sessionId: Int): KeyProvider {
         if (!ours(alias)) throw IOException("This key is kept on another phone")
         val entry = store().getEntry(alias, null) as? KeyStore.PrivateKeyEntry
             ?: throw IOException("This key is kept on another phone")
         val public = entry.certificate.publicKey
         return object : KeyProvider {
             override fun getPrivate(): PrivateKey {
-                unlock(entry.privateKey)
+                unlock(entry.privateKey, sessionId)
                 return entry.privateKey
             }
             override fun getPublic(): PublicKey = public
@@ -108,18 +111,22 @@ object HardwareKeys {
         }
     }
 
-    private fun unlock(key: PrivateKey) {
+    private fun unlock(key: PrivateKey, sessionId: Int) {
         if (ready(key)) return
         val request = UnlockRequest("Use the key on this phone")
-        synchronized(this) {
-            if (state.value != null) throw IOException("Another login is waiting to unlock")
-            state.value = request
-        }
-        try {
-            if (!runBlocking { request.done.await() }) throw IOException("Cancelled")
-        } finally {
-            state.compareAndSet(request, null)
-        }
+        val ok = Prompts.during(
+            sessionId,
+            show = {
+                if (state.value != null) throw IOException("Another login is waiting to unlock")
+                state.value = request
+            },
+            hide = { state.value = null },
+            cancel = {
+                request.closed = true
+                request.done.complete(false)
+            },
+        ) { runBlocking { request.done.await() } }
+        if (ok != true) throw CancelledException()
         if (!ready(key)) throw IOException("The key is still locked")
     }
 

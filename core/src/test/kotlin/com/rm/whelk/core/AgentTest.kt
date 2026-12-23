@@ -2,6 +2,10 @@ package com.rm.whelk.core
 
 import net.schmizz.sshj.common.Buffer
 import net.schmizz.sshj.common.Factory
+import net.schmizz.sshj.common.Message
+import net.schmizz.sshj.common.SSHPacket
+import net.schmizz.sshj.connection.ConnectionImpl
+import net.schmizz.sshj.transport.Transport
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
@@ -62,5 +66,47 @@ class AgentTest {
         assertEquals(1, asked)
         // Adding keys and the like is refused.
         assertEquals(AgentProtocol.FAILURE, agent.handle(byteArrayOf(17))[0].toInt())
+    }
+
+    @Test
+    fun onlySoManyChannels() {
+        val sent = java.util.Collections.synchronizedList(ArrayList<Message>())
+        val config = SshConnection.config(false)
+        val transport = java.lang.reflect.Proxy.newProxyInstance(javaClass.classLoader, arrayOf(Transport::class.java)) { _, m, args ->
+            when (m.name) {
+                "getConfig" -> config
+                "getTimeoutMs" -> 1000
+                "isRunning" -> true
+                "write" -> {
+                    sent += Message.fromByte((args[0] as SSHPacket).let { it.array()[it.rpos()] })
+                    1L
+                }
+                else -> null
+            }
+        } as Transport
+        val conn = ConnectionImpl(transport, config.keepAliveProvider)
+        val forwarder = AgentForwarder(conn, object : AgentKeys {
+            override fun keys() = keys
+            override fun allow(key: AgentKey) = false
+        })
+        conn.attach(forwarder)
+        fun open(id: Int) = conn.handle(Message.CHANNEL_OPEN, SSHPacket(Buffer.PlainBuffer()
+            .putString(AgentForwarder.TYPE).putUInt32(id.toLong()).putUInt32(65536).putUInt32(32768).compactData))
+        fun wait(what: String, done: () -> Boolean) {
+            val end = System.currentTimeMillis() + 5000
+            while (!done()) {
+                assertTrue(System.currentTimeMillis() < end, what)
+                Thread.sleep(10)
+            }
+        }
+        repeat(AgentForwarder.MAX_OPEN + 5) { open(it) }
+        wait("opened") { sent.count { it == Message.CHANNEL_OPEN_CONFIRMATION } == AgentForwarder.MAX_OPEN }
+        assertEquals(5, sent.count { it == Message.CHANNEL_OPEN_FAILURE })
+        // Once they're gone there's room again.
+        conn.notifyError(net.schmizz.sshj.common.SSHException("gone"))
+        wait("room again") {
+            open(100)
+            sent.count { it == Message.CHANNEL_OPEN_CONFIRMATION } > AgentForwarder.MAX_OPEN
+        }
     }
 }

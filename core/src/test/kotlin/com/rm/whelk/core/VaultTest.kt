@@ -145,7 +145,8 @@ class TeamTest {
         assertEquals("pw", back.password)
         assertEquals("KEY", back.privateKey)
         assertEquals("pp", back.passphrase)
-        assertEquals(false, back.secretsKept)
+        // Still marked, as this phone's may be out of date by then.
+        assertTrue(back.secretsKept)
         assertEquals("proxypw", merged.connection(c.id)!!.proxy.password)
 
         // A password removed on purpose elsewhere, from a copy with secrets, stays removed.

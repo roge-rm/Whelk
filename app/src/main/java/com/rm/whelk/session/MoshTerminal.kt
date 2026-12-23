@@ -18,6 +18,7 @@ import java.net.InetAddress
  */
 class MoshStarter(private val context: Context, private val session: Session) : ProcessSession.Preparer {
     @Volatile private var ssh: SshConnection? = null
+    @Volatile private var stopped = false
 
     override fun prepare(terminal: ProcessSession, columns: Int, rows: Int): ProcessSession.Command {
         val conn = session.connection ?: throw IllegalStateException("No connection")
@@ -28,8 +29,9 @@ class MoshStarter(private val context: Context, private val session: Session) : 
         val client = File(context.applicationInfo.nativeLibraryDir, "libmosh-client.so")
         if (!client.canExecute()) throw IllegalStateException("Mosh isn't built into this copy of Whelk")
 
-        val c = SshConnection(target, SessionPrompter(session.id) { terminal.progress(it) }, Store.hostKeys, null, SecurityKey.Signer(session.id), HardwareKeys::provider)
+        val c = SshConnection(target, SessionPrompter(session.id) { terminal.progress(it) }, Store.hostKeys, null, SecurityKey.Signer(session.id), { HardwareKeys.provider(it, session.id) })
         ssh = c
+        if (stopped) throw IllegalStateException("Cancelled")
         val connect: Mosh.Connect
         try {
             c.connect()
@@ -69,8 +71,8 @@ class MoshStarter(private val context: Context, private val session: Session) : 
     }
 
     override fun cancel() {
+        stopped = true
         Prompts.cancel(session.id)
-        SecurityKey.cancel(session.id)
         ssh?.let { c -> Sessions.io.execute { c.close() } }
     }
 

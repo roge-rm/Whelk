@@ -114,17 +114,18 @@ class Telnet(host: String, port: Int, private val terminalType: String) : Closea
     private fun subnegotiation() {
         val opt = raw.read()
         val data = java.io.ByteArrayOutputStream()
+        // Past the limit it's still read to its end, but not kept or acted on.
+        var tooLong = false
         while (true) {
-            val c = raw.read()
-            if (c < 0) throw IOException("Closed")
+            var c = raw.read()
             if (c == IAC) {
-                val n = raw.read()
-                if (n == SE) break
-                data.write(n)
-            } else {
-                data.write(c)
+                c = raw.read()
+                if (c == SE) break
             }
+            if (c < 0) throw IOException("Closed")
+            if (data.size() < MAX_SUBNEGOTIATION) data.write(c) else tooLong = true
         }
+        if (tooLong) return
         val bytes = data.toByteArray()
         // TTYPE SEND is 1.
         if (opt == TTYPE && bytes.isNotEmpty() && bytes[0].toInt() == 1) {
@@ -171,6 +172,7 @@ class Telnet(host: String, port: Int, private val terminalType: String) : Closea
     }
 
     private companion object {
+        const val MAX_SUBNEGOTIATION = 4096
         const val IAC = 255
         const val DONT = 254
         const val DO = 253

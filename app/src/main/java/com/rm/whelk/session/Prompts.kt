@@ -4,7 +4,6 @@ import com.rm.whelk.core.HostKeyCheck
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.runBlocking
 
 /** A question for the user from a connecting session. */
@@ -36,20 +35,47 @@ class Pending(val ask: Ask) {
 
 /**
  * Questions waiting for the user. Sessions ask from their own threads and block; the UI shows the
- * first waiting question and answers it.
+ * first waiting question and answers it. Security keys and phone keys have dialogs of their own, and
+ * go through [during] to be cancelled and alerted the same way.
  */
 object Prompts {
     private val state = MutableStateFlow<List<Pending>>(emptyList())
     val pending: StateFlow<List<Pending>> = state
 
-    /** Blocks until answered. Null means cancelled. */
+    /** Ids that were cancelled. Each session, file browser and key copy has an id of its own, never used again. */
+    private val closed = HashSet<Int>()
+
+    /** Blocks until answered. Null means cancelled, or that the session has closed. */
     fun ask(ask: Ask): String? {
         val p = Pending(ask)
-        state.update { it + p }
-        return try {
+        return during(ask.sessionId, { state.value += p }, { state.value -= p }, { p.answer.complete(null) }) {
             runBlocking { p.answer.await() }
+        }
+    }
+
+    private class Waiting(val sessionId: Int, val cancel: () -> Unit)
+    private val waiting = ArrayList<Waiting>()
+
+    /**
+     * Runs [show], blocks in [wait], then runs [hide]. [cancel] has to end the wait, and is called if the
+     * session closes. Null without showing anything if it already has. [show] can throw to give up.
+     */
+    internal fun <T> during(sessionId: Int, show: () -> Unit, hide: () -> Unit, cancel: () -> Unit, wait: () -> T): T? {
+        val w = Waiting(sessionId, cancel)
+        synchronized(this) {
+            if (sessionId in closed) return null
+            show()
+            waiting += w
+            if (!Alerts.appVisible) Alerts.questionWaiting()
+        }
+        return try {
+            wait()
         } finally {
-            state.update { it - p }
+            synchronized(this) {
+                hide()
+                waiting -= w
+                if (waiting.isEmpty()) Alerts.questionsAnswered()
+            }
         }
     }
 
@@ -57,8 +83,9 @@ object Prompts {
         p.answer.complete(value)
     }
 
-    /** Cancels everything a session is waiting on, when it closes. */
-    fun cancel(sessionId: Int) {
-        state.value.filter { it.ask.sessionId == sessionId }.forEach { it.answer.complete(null) }
+    /** Cancels everything a session is waiting on, and anything it asks later, when it closes. */
+    fun cancel(sessionId: Int): Unit = synchronized(this) {
+        closed += sessionId
+        waiting.filter { it.sessionId == sessionId }.forEach { it.cancel() }
     }
 }

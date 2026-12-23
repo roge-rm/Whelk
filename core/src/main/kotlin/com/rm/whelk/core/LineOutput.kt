@@ -26,3 +26,16 @@ class LineOutput(out: OutputStream, private val settings: LineSettings, private 
         }
     }
 }
+
+/**
+ * Reads until something comes, for a port whose read can give nothing without having ended. Waits
+ * [pauseMs] after an empty read, so one that always returns at once doesn't spin. [read] has to
+ * throw once the port is closed.
+ */
+fun readSome(pauseMs: Long = 10, read: () -> Int): Int {
+    while (true) {
+        val n = read()
+        if (n != 0) return n
+        Thread.sleep(pauseMs)
+    }
+}

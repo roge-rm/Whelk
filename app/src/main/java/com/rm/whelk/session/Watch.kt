@@ -4,9 +4,11 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import com.rm.whelk.MainActivity
+import com.rm.whelk.OpenActivity
 import com.rm.whelk.R
 import com.rm.whelk.WhelkApp
 import com.rm.whelk.core.AnsiText
@@ -34,24 +36,46 @@ object Alerts {
 
     fun away(s: Session) = !appVisible || shownSession != s.id
 
-    private val lastPosted = HashMap<Int, Long>()
+    private class Slot {
+        /** When it was last shown and last sounded, in elapsed time. */
+        var shownAt: Long? = null
+        var soundedAt: Long? = null
+        /** The newest message held back, shown once the slot's second is up. */
+        var held: Pair<String, String>? = null
+    }
+
+    private val slots = HashMap<Int, Slot>()
 
     /**
      * Shows a notification for [s]. A tap opens that session. Each [kind] has its own slot per
      * session. The lock screen shows only that there's an alert, and each slot sounds at most once
-     * every [MIN_GAP_MS], so a program can't fill the screen or keep buzzing.
+     * every [MIN_GAP_MS], so a program can't fill the screen or keep buzzing. In a burst a slot
+     * changes once a second and ends on the last message.
      */
-    fun post(s: Session, kind: Int, title: String, text: String) {
-        val slot = 1000 + s.id * 8 + kind
-        val now = System.currentTimeMillis()
-        val quiet = synchronized(lastPosted) {
-            val last = lastPosted[slot] ?: 0L
-            (now - last < MIN_GAP_MS).also { if (!it) lastPosted[slot] = now }
-        }
-        val open = Intent(context, MainActivity::class.java)
-            .setAction(MainActivity.ACTION_SHOW_SESSION)
-            .putExtra(MainActivity.EXTRA_SESSION, s.id)
-            .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+    fun post(s: Session, kind: Int, title: String, text: String): Unit = synchronized(slots) {
+        val slot = slots.getOrPut(slotId(s, kind)) { Slot() }
+        val since = slot.shownAt?.let { SystemClock.elapsedRealtime() - it }
+        if (since == null || since >= BURST_MS) return show(s, kind, slot, title, text)
+        val waiting = slot.held != null
+        slot.held = title to text
+        if (!waiting) Sessions.main.postDelayed({
+            synchronized(slots) { slot.held?.let { (t, m) -> show(s, kind, slot, t, m) } }
+        }, BURST_MS - since)
+    }
+
+    private fun slotId(s: Session, kind: Int) = 1000 + s.id * 8 + kind
+
+    /** Called holding [slots], so a slot's messages stay in order. */
+    private fun show(s: Session, kind: Int, slot: Slot, title: String, text: String) {
+        val now = SystemClock.elapsedRealtime()
+        slot.held = null
+        slot.shownAt = now
+        val quiet = slot.soundedAt?.let { now - it < MIN_GAP_MS } ?: false
+        if (!quiet) slot.soundedAt = now
+        val open = Intent(context, OpenActivity::class.java)
+            .setAction(OpenActivity.ACTION_SHOW_SESSION)
+            .putExtra(OpenActivity.EXTRA_ID, s.id)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         val n = NotificationCompat.Builder(context, WhelkApp.CHANNEL_ALERTS)
             .setSmallIcon(R.drawable.ic_notification)
             .setColor(0xFFC6F24E.toInt())
@@ -70,16 +94,43 @@ object Alerts {
             )
             .setContentIntent(PendingIntent.getActivity(context, s.id * 8 + kind, open, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT))
             .build()
-        runCatching { NotificationManagerCompat.from(context).notify(slot, n) }
+        runCatching { NotificationManagerCompat.from(context).notify(slotId(s, kind), n) }
     }
 
     /** Clears a session's notifications, when it's opened. */
-    fun clear(s: Session) {
+    fun clear(s: Session): Unit = synchronized(slots) {
         val nm = NotificationManagerCompat.from(context)
-        for (k in 0 until 8) nm.cancel(1000 + s.id * 8 + k)
+        for (k in 0 until 8) {
+            slots[slotId(s, k)]?.held = null
+            nm.cancel(slotId(s, k))
+        }
     }
 
+    /** Tells the user something is waiting for an answer in the app. Says nothing about what. */
+    fun questionWaiting() {
+        val n = NotificationCompat.Builder(context, WhelkApp.CHANNEL_ALERTS)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setColor(0xFFC6F24E.toInt())
+            .setContentTitle("Waiting for your answer")
+            .setOnlyAlertOnce(true)
+            .setAutoCancel(true)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setContentIntent(
+                PendingIntent.getActivity(
+                    context, 0, Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+                    PendingIntent.FLAG_IMMUTABLE,
+                ),
+            )
+            .build()
+        runCatching { NotificationManagerCompat.from(context).notify(QUESTION_ID, n) }
+    }
+
+    fun questionsAnswered() = NotificationManagerCompat.from(context).cancel(QUESTION_ID)
+
+    /** [SessionService] has 1, and sessions start at 1000. */
+    private const val QUESTION_ID = 2
     private const val MIN_GAP_MS = 10_000L
+    private const val BURST_MS = 1_000L
 
     const val KIND_ACTIVITY = 0
     const val KIND_QUIET = 1

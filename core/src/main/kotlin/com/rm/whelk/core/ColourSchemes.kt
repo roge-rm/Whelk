@@ -1,5 +1,6 @@
 package com.rm.whelk.core
 
+import kotlinx.serialization.EncodeDefault
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -16,7 +17,7 @@ data class ColourScheme(
     val cursor: Long = 0xFFFFFFFF,
     /** The 16 ANSI colours. */
     val ansi: List<Long> = emptyList(),
-    override val updated: Long = now(),
+    @EncodeDefault override val updated: Long = now(),
     override val deleted: Boolean = false,
 ) : Item
 

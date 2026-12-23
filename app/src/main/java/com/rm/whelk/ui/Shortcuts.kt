@@ -5,7 +5,7 @@ import android.content.Intent
 import androidx.core.content.pm.ShortcutInfoCompat
 import androidx.core.content.pm.ShortcutManagerCompat
 import androidx.core.graphics.drawable.IconCompat
-import com.rm.whelk.MainActivity
+import com.rm.whelk.OpenActivity
 import com.rm.whelk.R
 import com.rm.whelk.core.Connection
 import com.rm.whelk.core.Vault
@@ -15,9 +15,9 @@ object Shortcuts {
     private const val RECENT = 4
 
     private fun shortcut(context: Context, vault: Vault, c: Connection): ShortcutInfoCompat {
-        val intent = Intent(context, MainActivity::class.java)
-            .setAction(MainActivity.ACTION_CONNECT)
-            .putExtra(MainActivity.EXTRA_CONNECTION, c.id)
+        val intent = Intent(context, OpenActivity::class.java)
+            .setAction(OpenActivity.ACTION_CONNECT)
+            .putExtra(OpenActivity.EXTRA_ID, c.id)
         val title = c.title(vault)
         return ShortcutInfoCompat.Builder(context, "c-" + c.id)
             .setShortLabel(title.take(24))

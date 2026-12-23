@@ -4,7 +4,6 @@ import android.app.Activity
 import android.app.PendingIntent
 import android.appwidget.AppWidgetManager
 import android.appwidget.AppWidgetProvider
-import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -22,8 +21,9 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
-import com.rm.whelk.MainActivity
+import com.rm.whelk.OpenActivity
 import com.rm.whelk.R
+import com.rm.whelk.data.Lock
 import com.rm.whelk.data.Store
 import com.rm.whelk.session.SessionState
 import com.rm.whelk.session.Sessions
@@ -50,19 +50,25 @@ class ConnectionWidget : AppWidgetProvider() {
 
     companion object {
         fun draw(context: Context, manager: AppWidgetManager, widgetId: Int) {
+            if (!Store.isOpen) return
             val vault = Store.vault.value
             val c = vault.connection(WidgetPrefs.get(context, widgetId))
             val views = RemoteViews(context.packageName, R.layout.widget)
             views.setTextViewText(R.id.widget_label, c?.title(vault) ?: "Gone")
-            val open = Intent(context, MainActivity::class.java)
-                .setAction(MainActivity.ACTION_CONNECT)
-                .putExtra(MainActivity.EXTRA_CONNECTION, c?.id)
+            val open = Intent(context, OpenActivity::class.java)
+                .setAction(OpenActivity.ACTION_CONNECT)
+                .putExtra(OpenActivity.EXTRA_ID, c?.id)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             views.setOnClickPendingIntent(
                 R.id.widget_root,
                 PendingIntent.getActivity(context, widgetId, open, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT),
             )
             manager.updateAppWidget(widgetId, views)
+        }
+
+        fun refreshAll(context: Context) {
+            val manager = AppWidgetManager.getInstance(context)
+            for (id in manager.getAppWidgetIds(ComponentName(context, ConnectionWidget::class.java))) draw(context, manager, id)
         }
     }
 }
@@ -79,15 +85,19 @@ class ForwardWidget : AppWidgetProvider() {
 
     companion object {
         fun draw(context: Context, manager: AppWidgetManager, widgetId: Int) {
+            if (!Store.isOpen) return
             val f = Store.vault.value.forward(WidgetPrefs.get(context, widgetId))
             val running = f != null && Sessions.list.value.any { it.forwards.value.containsKey(f.id) }
             val views = RemoteViews(context.packageName, R.layout.widget)
             views.setTextViewText(R.id.widget_label, f?.title() ?: "Gone")
             views.setInt(R.id.widget_root, "setBackgroundResource", if (running) R.drawable.widget_background_on else R.drawable.widget_background)
-            val toggle = Intent(context, ForwardToggle::class.java).putExtra(ForwardToggle.EXTRA_FORWARD, f?.id)
+            val toggle = Intent(context, OpenActivity::class.java)
+                .setAction(OpenActivity.ACTION_FORWARD)
+                .putExtra(OpenActivity.EXTRA_ID, f?.id)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             views.setOnClickPendingIntent(
                 R.id.widget_root,
-                PendingIntent.getBroadcast(context, widgetId, toggle, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT),
+                PendingIntent.getActivity(context, widgetId, toggle, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT),
             )
             manager.updateAppWidget(widgetId, views)
         }
@@ -100,22 +110,34 @@ class ForwardWidget : AppWidgetProvider() {
     }
 }
 
-/** A tap on a forward widget. */
-class ForwardToggle : BroadcastReceiver() {
-    override fun onReceive(context: Context, intent: Intent) {
-        val f = Store.vault.value.forward(intent.getStringExtra(EXTRA_FORWARD)) ?: return
+/** Starts and stops a widget's port forward. */
+object ForwardToggle {
+    /**
+     * A tap on the widget. False when the app has to be opened first, as the vault isn't open or
+     * starting the forward has to wait for the app lock.
+     */
+    fun tapped(context: Context, forwardId: String): Boolean {
+        if (!Store.isOpen) return false
+        val running = Sessions.list.value.firstOrNull { it.forwards.value.containsKey(forwardId) }
+        when {
+            running != null -> running.stopForward(forwardId)
+            Lock.needsUnlock() -> return false
+            else -> start(context, forwardId)
+        }
+        return true
+    }
+
+    /** Starts the forward if it isn't running, connecting in the background if needed. */
+    fun start(context: Context, forwardId: String) {
+        val f = Store.vault.value.forward(forwardId) ?: return
         val conn = Store.vault.value.connection(f.connectionId) ?: return
         val session = Sessions.list.value.firstOrNull { it.connection?.id == conn.id && it.state.value != SessionState.CLOSED }
         when {
-            session != null && session.forwards.value.containsKey(f.id) -> session.stopForward(f.id)
-            session?.ssh != null -> session.startForward(f)
-            session != null -> session.autoForwards += f.id
-            else -> Sessions.open(context, conn, setOf(f.id))
+            session == null -> Sessions.open(context, conn, setOf(f.id))
+            session.forwards.value.containsKey(f.id) -> return
+            session.ssh != null -> session.startForward(f)
+            else -> session.autoForwards += f.id
         }
-    }
-
-    companion object {
-        const val EXTRA_FORWARD = "forward"
     }
 }
 
@@ -154,6 +176,7 @@ class WidgetSetup : androidx.fragment.app.FragmentActivity() {
     private fun show(widgetId: Int, provider: ComponentName) {
         val manager = AppWidgetManager.getInstance(this)
         val forForward = provider.className == ForwardWidget::class.java.name
+        val opened = Store.isOpen
         val vault = Store.vault.value
         val items: List<Pair<String, String>> = if (forForward) {
             vault.liveForwards().map { it.id to it.title() }
@@ -172,7 +195,7 @@ class WidgetSetup : androidx.fragment.app.FragmentActivity() {
                                 modifier = Modifier.padding(16.dp),
                             )
                         }
-                        if (items.isEmpty()) item { Text(if (forForward) "No port forwards yet." else "No connections yet.", Modifier.padding(16.dp)) }
+                        if (items.isEmpty()) item { Text(if (!opened) "Couldn't open your saved connections. Open Whelk to try again." else if (forForward) "No port forwards yet." else "No connections yet.", Modifier.padding(16.dp)) }
                         items(items) { (id, title) ->
                             ListItem(
                                 headlineContent = { Text(title) },

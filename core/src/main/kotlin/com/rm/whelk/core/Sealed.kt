@@ -4,9 +4,9 @@ import org.bouncycastle.crypto.generators.Argon2BytesGenerator
 import org.bouncycastle.crypto.params.Argon2Parameters
 import java.io.IOException
 import java.nio.ByteBuffer
-import java.security.MessageDigest
 import java.security.SecureRandom
 import javax.crypto.Cipher
+import javax.crypto.Mac
 import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.PBEKeySpec
@@ -41,6 +41,9 @@ object Sealed {
     private val keys = object : LinkedHashMap<String, SecretKeySpec>(16, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, SecretKeySpec>?) = size > 16
     }
+
+    /** Keys the cache's index, and is new each run, so the index can't be used to guess a passphrase. */
+    private val indexKey = SecretKeySpec(ByteArray(32).also { random.nextBytes(it) }, "HmacSHA256")
 
     class WrongPassphrase : IOException("Wrong passphrase, or the file is damaged")
 
@@ -93,10 +96,14 @@ object Sealed {
     }
 
     private fun cacheKey(kind: String, passphrase: CharArray, salt: ByteArray, vararg params: Int): String {
-        val digest = MessageDigest.getInstance("SHA-256")
-        digest.update(String(passphrase).toByteArray(Charsets.UTF_8))
-        digest.update(salt)
-        return kind + params.joinToString(",", ":", ":") + digest.digest().joinToString("") { "%02x".format(it) }
+        val mac = Mac.getInstance("HmacSHA256").apply { init(indexKey) }
+        // The salt is always 16 bytes, so it can't run into the passphrase.
+        mac.update(salt)
+        for (c in passphrase) {
+            mac.update((c.code shr 8).toByte())
+            mac.update(c.code.toByte())
+        }
+        return kind + params.joinToString(",", ":", ":") + mac.doFinal().joinToString("") { "%02x".format(it) }
     }
 
     private fun argon2(passphrase: CharArray, salt: ByteArray, memoryKib: Int, passes: Int, lanes: Int): SecretKeySpec {

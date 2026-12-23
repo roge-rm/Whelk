@@ -9,12 +9,16 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.window.DialogProperties
 import androidx.fragment.app.FragmentActivity
 import android.view.WindowManager
 import androidx.biometric.BiometricManager
@@ -27,6 +31,7 @@ import com.rm.whelk.data.Lock
 import com.rm.whelk.data.Settings
 import com.rm.whelk.data.Store
 import com.rm.whelk.data.Sync
+import com.rm.whelk.data.VaultStatus
 import com.rm.whelk.session.Sessions
 import com.rm.whelk.ui.BackupScreen
 import com.rm.whelk.ui.LockScreen
@@ -41,7 +46,9 @@ import com.rm.whelk.ui.PromptHost
 import com.rm.whelk.ui.Screen
 import com.rm.whelk.ui.SettingsScreen
 import com.rm.whelk.ui.TerminalScreen
+import com.rm.whelk.ui.VaultFailedScreen
 import com.rm.whelk.ui.WhelkTheme
+import kotlinx.coroutines.awaitCancellation
 
 class MainActivity : FragmentActivity() {
     private val nav = Nav()
@@ -49,6 +56,7 @@ class MainActivity : FragmentActivity() {
     override fun onStart() {
         super.onStart()
         Lock.onStart()
+        Store.retry()
         Sync.schedule()
     }
 
@@ -78,31 +86,33 @@ class MainActivity : FragmentActivity() {
     override fun onNewIntent(intent: android.content.Intent) {
         super.onNewIntent(intent)
         debugClip(intent)
-        pendingIntent = intent
+        takeOutside(intent)
     }
 
-    /** A connection widget's tap opens a session for it; a session notification's tap shows it. */
-    /** An intent to act on once the lock allows it. */
-    private var pendingIntent by mutableStateOf<android.content.Intent?>(null)
+    /** A connection that an intent from outside asked for, until the user answers. */
+    private var askedFor by mutableStateOf<String?>(null)
 
-    private fun handle(intent: android.content.Intent?) {
-        if (intent?.action == ACTION_SHOW_SESSION) {
-            val id = intent.getIntExtra(EXTRA_SESSION, -1)
-            intent.action = null
-            Sessions.current(id)?.let { nav.reset(Screen.Terminal(it.id)) }
-            return
-        }
+    /**
+     * Any app can send this activity a connect intent, and shortcuts pinned by 0.6.4 and older do too, so
+     * those ask first. Our own widgets, shortcuts and notifications come through [OpenActivity].
+     */
+    private fun takeOutside(intent: android.content.Intent?) {
         if (intent?.action != ACTION_CONNECT) return
-        val c = Store.vault.value.connection(intent.getStringExtra(EXTRA_CONNECTION)) ?: return
+        askedFor = intent.getStringExtra(EXTRA_CONNECTION)
         intent.action = null
-        nav.reset(Screen.Terminal(Sessions.open(this, c).id))
+    }
+
+    private fun handle(opening: Opening) {
+        when (opening) {
+            is Opening.Show -> Sessions.current(opening.sessionId)?.let { nav.reset(Screen.Terminal(it.id)) }
+            is Opening.Connect -> Store.vault.value.connection(opening.connectionId)?.let { nav.reset(Screen.Terminal(Sessions.open(this, it).id)) }
+            is Opening.Forward -> com.rm.whelk.widget.ForwardToggle.start(this, opening.forwardId)
+        }
     }
 
     companion object {
         const val ACTION_CONNECT = "com.rm.whelk.CONNECT"
         const val EXTRA_CONNECTION = "connection"
-        const val ACTION_SHOW_SESSION = "com.rm.whelk.SHOW_SESSION"
-        const val EXTRA_SESSION = "session"
     }
 
     /**
@@ -126,7 +136,7 @@ class MainActivity : FragmentActivity() {
     }
 
     /** Fingerprint or screen lock, so a key in the phone's hardware can sign. */
-    private fun unlockKey(request: com.rm.whelk.session.UnlockRequest) {
+    private fun unlockKey(request: com.rm.whelk.session.UnlockRequest): BiometricPrompt {
         val keys = com.rm.whelk.session.HardwareKeys
         val prompt = BiometricPrompt(this, ContextCompat.getMainExecutor(this), object : BiometricPrompt.AuthenticationCallback() {
             override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) = keys.answer(request, true)
@@ -141,6 +151,7 @@ class MainActivity : FragmentActivity() {
                 .setAllowedAuthenticators(allowed or BiometricManager.Authenticators.DEVICE_CREDENTIAL)
                 .build()
         )
+        return prompt
     }
 
     fun unlock() {
@@ -163,22 +174,33 @@ class MainActivity : FragmentActivity() {
         // The splash is only for opening from the launcher; widgets, shortcuts and notifications go straight in.
         val showSplash = savedInstanceState == null && intent?.action == android.content.Intent.ACTION_MAIN
         debugClip(intent)
-        pendingIntent = intent
+        takeOutside(intent)
         setContent {
             var splash by remember { mutableStateOf(showSplash) }
             WhelkTheme {
                 Surface(Modifier.fillMaxSize()) {
                     val locked by Lock.locked.collectAsState()
+                    val vaultStatus by Store.status.collectAsState()
+                    val setAside by Store.setAside.collectAsState()
                     val keyJob by com.rm.whelk.session.SecurityKey.pending.collectAsState()
                     val unlockRequest by com.rm.whelk.session.HardwareKeys.pending.collectAsState()
-                    LaunchedEffect(unlockRequest) { unlockRequest?.let { unlockKey(it) } }
-                    // Connections from widgets, shortcuts and notifications wait until the app is unlocked.
-                    val waiting = pendingIntent
-                    LaunchedEffect(waiting, locked) {
-                        if (waiting != null && !locked) {
-                            pendingIntent = null
-                            handle(waiting)
+                    LaunchedEffect(unlockRequest, locked) {
+                        val request = unlockRequest ?: return@LaunchedEffect
+                        if (locked) return@LaunchedEffect
+                        val prompt = unlockKey(request)
+                        try {
+                            awaitCancellation()
+                        } finally {
+                            if (request.closed) prompt.cancelAuthentication()
                         }
+                    }
+                    // Connections from widgets, shortcuts and notifications wait until the app is unlocked and the vault is open.
+                    val opening by Opening.pending.collectAsState()
+                    LaunchedEffect(opening, locked, vaultStatus) {
+                        val o = opening ?: return@LaunchedEffect
+                        // This can run before onStart locks the app, so the lock is asked too. Unlocking runs it again.
+                        if (locked || Lock.needsUnlock()) return@LaunchedEffect
+                        if (vaultStatus == VaultStatus.OPEN && Opening.pending.compareAndSet(o, null)) handle(o)
                     }
                     // Listen for security keys only while something is waiting on one.
                     LaunchedEffect(keyJob) {
@@ -188,8 +210,17 @@ class MainActivity : FragmentActivity() {
                     if (locked) {
                         LockScreen(onUnlock = ::unlock)
                         if (!splash) LaunchedEffect(Unit) { unlock() }
+                    } else if (vaultStatus != VaultStatus.OPEN) {
+                        VaultFailedScreen(trying = vaultStatus == VaultStatus.OPENING, onRetry = Store::retry, onStartEmpty = Store::startEmpty)
                     } else {
                         App(nav)
+                        askedFor?.let { Store.vault.value.connection(it) }?.let { c ->
+                            AskToConnect(c.title(Store.vault.value)) { ok ->
+                                askedFor = null
+                                if (ok) handle(Opening.Connect(c.id))
+                            }
+                        }
+                        if (setAside && !splash) com.rm.whelk.ui.SetAsideDialog(onDismiss = Store::setAsideSeen)
                     }
                     if (splash) com.rm.whelk.ui.Splash(onDone = { splash = false })
                     else LaunchedEffect(Unit) { askForNotifications() }
@@ -197,6 +228,18 @@ class MainActivity : FragmentActivity() {
             }
         }
     }
+}
+
+@Composable
+private fun AskToConnect(title: String, onAnswer: (Boolean) -> Unit) {
+    AlertDialog(
+        onDismissRequest = { onAnswer(false) },
+        properties = DialogProperties(dismissOnClickOutside = false),
+        title = { Text("Connect to $title?") },
+        text = { Text("Another app asked for this, or a shortcut pinned by an older version of Whelk.") },
+        confirmButton = { TextButton(onClick = { onAnswer(true) }) { Text("Connect") } },
+        dismissButton = { TextButton(onClick = { onAnswer(false) }) { Text("Cancel") } },
+    )
 }
 
 @Composable

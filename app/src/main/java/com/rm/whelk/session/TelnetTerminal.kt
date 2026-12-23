@@ -3,6 +3,8 @@ package com.rm.whelk.session
 import com.rm.whelk.core.Codec
 import com.rm.whelk.core.Telnet
 import com.rm.whelk.data.Settings
+import com.rm.whelk.data.Store
+import com.rm.whelk.data.TeamReview
 import com.termux.terminal.StreamSession
 import com.termux.terminal.TerminalSessionClient
 
@@ -17,6 +19,8 @@ class TelnetTerminal(
 
     override fun connect(columns: Int, rows: Int): Streams {
         val conn = session.connection ?: throw IllegalStateException("No connection")
+        TeamReview.confirm(session.id, conn, Store.vault.value)
+        if (stopped) throw IllegalStateException("Cancelled")
         feed("Connecting to ${conn.host}:${conn.port}…")
         val t = Telnet(conn.host.trim(), conn.port, Settings.value.terminalType)
         telnet = t
@@ -38,6 +42,7 @@ class TelnetTerminal(
 
     override fun onFinish() {
         stopped = true
+        Prompts.cancel(session.id)
         val t = telnet
         Sessions.io.execute { t?.close() }
         if (t == null) finished("\r\n[Disconnected]")

@@ -1,14 +1,18 @@
 package com.rm.whelk.core
 
+import com.hierynomus.sshj.common.KeyDecryptionFailedException
 import com.hierynomus.sshj.userauth.fido.SecurityKeySigner
 import com.hierynomus.sshj.userauth.keyprovider.OpenSSHKeyV1KeyFile
 import net.schmizz.sshj.DefaultConfig
+import net.schmizz.sshj.common.Base64Decoder
 import net.schmizz.sshj.common.Buffer
 import net.schmizz.sshj.common.Factory
 import net.schmizz.sshj.common.KeyType
 import net.schmizz.sshj.userauth.keyprovider.FileKeyProvider
+import net.schmizz.sshj.userauth.keyprovider.KeyFormat
 import net.schmizz.sshj.userauth.keyprovider.KeyProvider
 import net.schmizz.sshj.userauth.keyprovider.KeyProviderUtil
+import net.schmizz.sshj.userauth.keyprovider.PKCS8KeyFile
 import net.schmizz.sshj.userauth.password.PasswordFinder
 import net.schmizz.sshj.userauth.password.Resource
 import org.bouncycastle.crypto.AsymmetricCipherKeyPair
@@ -23,11 +27,21 @@ import org.bouncycastle.crypto.params.ECPrivateKeyParameters
 import org.bouncycastle.crypto.params.ECPublicKeyParameters
 import org.bouncycastle.crypto.params.Ed25519PrivateKeyParameters
 import org.bouncycastle.crypto.params.Ed25519PublicKeyParameters
+import org.bouncycastle.crypto.params.RSAKeyParameters
 import org.bouncycastle.crypto.params.RSAPrivateCrtKeyParameters
 import org.bouncycastle.crypto.util.OpenSSHPublicKeyUtil
+import org.bouncycastle.crypto.util.PrivateKeyFactory
+import org.bouncycastle.asn1.ASN1Encodable
+import org.bouncycastle.asn1.ASN1Integer
+import org.bouncycastle.asn1.ASN1Sequence
+import org.bouncycastle.asn1.pkcs.PrivateKeyInfo
 import org.bouncycastle.asn1.x9.ECNamedCurveTable
+import org.bouncycastle.math.ec.FixedPointCombMultiplier
+import java.io.IOException
+import java.io.InputStream
 import java.math.BigInteger
 import java.security.MessageDigest
+import java.security.PrivateKey
 import java.security.PublicKey
 import java.security.SecureRandom
 import java.util.Base64
@@ -120,15 +134,20 @@ object Keys {
     fun isEncrypted(privateKey: String): Boolean {
         if (privateKey.contains("ENCRYPTED") || privateKey.contains("Proc-Type: 4,ENCRYPTED")) return true
         if (privateKey.contains("Encryption:") && !privateKey.contains("Encryption: none")) return true
-        if (privateKey.contains("BEGIN OPENSSH PRIVATE KEY")) {
-            return try {
-                provider(privateKey, null).public
-                false
-            } catch (e: Exception) {
-                true
-            }
+        // A damaged file isn't a locked one, so this goes by what the header says.
+        return privateKey.contains("BEGIN OPENSSH PRIVATE KEY") && openSshHeader(privateKey)?.let { it.cipher != "none" } == true
+    }
+
+    /** Text from a picked key or certificate file, or null if it's too long to be one. */
+    fun readText(input: InputStream): String? {
+        val buf = ByteArray(MAX_FILE + 1)
+        var n = 0
+        while (n < buf.size) {
+            val r = input.read(buf, n, buf.size - n)
+            if (r < 0) break
+            n += r
         }
-        return false
+        return if (n > MAX_FILE) null else String(buf, 0, n, Charsets.UTF_8)
     }
 
     /**
@@ -141,6 +160,9 @@ object Keys {
         certificate: String? = null,
         securityKey: SecurityKeySigner? = null,
     ): KeyProvider {
+        if (Pkcs8.isEncrypted(privateKey)) {
+            return Guarded(EncryptedPkcs8(privateKey, passphrase, certificate)) { checkWork(KeyFormat.PKCS8, privateKey) }
+        }
         val format = KeyProviderUtil.detectKeyFileFormat(privateKey, false)
         val fkp: FileKeyProvider = Factory.Named.Util.create(config.fileKeyProviderFactories, format.toString())
             ?: throw IllegalArgumentException("Not a key Whelk can read")
@@ -152,7 +174,133 @@ object Keys {
         // A security key's file says how to find the credential; the signing happens on the key.
         if (securityKey != null && fkp is OpenSSHKeyV1KeyFile) fkp.setSecurityKeySigner(securityKey)
         fkp.init(privateKey, certificate?.trim()?.ifEmpty { null }, finder)
-        return fkp
+        return Guarded(fkp) { checkWork(format, privateKey) }
+    }
+
+    /** The key file is the trouble here, so another passphrase won't help. */
+    class UnusableKey(message: String) : IOException(message)
+
+    /** An encrypted PKCS#8 key, decrypted when it's first needed and then handed to sshj in memory. */
+    private class EncryptedPkcs8(text: String, passphrase: String?, certificate: String?) : KeyProvider {
+        private val key: KeyProvider by lazy {
+            val info = usable {
+                Pkcs8.decrypt(Pkcs8.read(text)) {
+                    passphrase?.toCharArray() ?: throw MissingPassphrase()
+                }
+            }
+            usable { plainProvider(info, certificate) }
+        }
+
+        override fun getPrivate(): PrivateKey = key.let { usable { it.private } }
+        override fun getPublic(): PublicKey = key.let { usable { it.public } }
+        override fun getType(): KeyType = key.let { usable { it.type } }
+
+        private fun <T> usable(read: () -> T): T = try {
+            read()
+        } catch (e: KeyDecryptionFailedException) {
+            throw e
+        } catch (e: MissingPassphrase) {
+            throw e
+        } catch (e: UnusableKey) {
+            throw e
+        } catch (e: Exception) {
+            throw UnusableKey(UNREADABLE)
+        }
+    }
+
+    private class MissingPassphrase : IllegalArgumentException("The key needs its passphrase")
+
+    /**
+     * sshj can't read Ed25519 keys from PKCS#8, or use a certificate with one, so the kinds Whelk
+     * can write go to it in OpenSSH's format. The rest, like DSA, stay as they are.
+     */
+    private fun plainProvider(info: PrivateKeyInfo, certificate: String?): KeyProvider {
+        val private = PrivateKeyFactory.createKey(info)
+        val public = when (private) {
+            is Ed25519PrivateKeyParameters -> private.generatePublicKey()
+            is ECPrivateKeyParameters -> ECPublicKeyParameters(FixedPointCombMultiplier().multiply(private.parameters.g, private.d), private.parameters)
+            is RSAPrivateCrtKeyParameters -> RSAKeyParameters(false, private.modulus, private.publicExponent)
+            else -> return PKCS8KeyFile().apply { init(pem("PRIVATE KEY", info.encoded), null, null) }
+        }
+        val pair = AsymmetricCipherKeyPair(public, private)
+        val text = openSshPrivate(pair, OpenSSHPublicKeyUtil.encodePublicKey(public), "")
+        return OpenSSHKeyV1KeyFile().apply { init(text, certificate?.trim()?.ifEmpty { null }, null) }
+    }
+
+    /**
+     * Reads the key when it's first needed, after [check]. sshj's errors can quote the whole key
+     * file, so those are replaced, and a file made to use up the stack or memory is an ordinary error.
+     */
+    private class Guarded(private val key: KeyProvider, private val check: () -> Unit) : KeyProvider {
+        private var checked = false
+
+        override fun getPrivate(): PrivateKey = guard { key.private }
+        override fun getPublic(): PublicKey = guard { key.public }
+        override fun getType(): KeyType = guard { key.type }
+        override fun toString() = "the private key"
+
+        private fun <T> guard(read: () -> T): T = try {
+            if (!checked) check()
+            checked = true
+            read()
+        } catch (e: StackOverflowError) {
+            throw UnusableKey(UNREADABLE)
+        } catch (e: OutOfMemoryError) {
+            throw UnusableKey(UNREADABLE)
+        } catch (e: IOException) {
+            throw if (e.message.orEmpty().contains("-----")) UnusableKey(UNREADABLE) else e
+        }
+    }
+
+    private class OpenSshHeader(val cipher: String, val rounds: Int)
+
+    /** What an openssh-key-v1 file says about its encryption, or null if it can't be read. */
+    private fun openSshHeader(text: String): OpenSshHeader? = try {
+        val lines = text.lines().dropWhile { !it.startsWith("-----BEGIN ") }.drop(1).takeWhile { !it.startsWith("-----END ") }
+        val b = Buffer.PlainBuffer(Base64Decoder.decode(lines.joinToString("")))
+        b.readRawBytes(ByteArray(15)) // "openssh-key-v1" and a zero
+        val cipher = b.readString()
+        val kdf = b.readString()
+        val options = Buffer.PlainBuffer(b.readBytes())
+        OpenSshHeader(cipher, if (kdf == "bcrypt") { options.readBytes(); options.readUInt32AsInt() } else 0)
+    } catch (e: Exception) {
+        null
+    }
+
+    /** Turns down a key file whose passphrase settings would tie the phone up or run it out of memory. */
+    private fun checkWork(format: KeyFormat, text: String) {
+        val ok = when (format) {
+            KeyFormat.OpenSSHv1 -> (openSshHeader(text) ?: throw UnusableKey(UNREADABLE)).rounds <= MAX_BCRYPT_ROUNDS
+            KeyFormat.PuTTY -> {
+                fun most(name: String): Long = text.lines().filter { it.startsWith("$name: ") }
+                    .maxOfOrNull { it.substringAfter(": ").toLongOrNull() ?: Long.MAX_VALUE } ?: 0
+                val memory = most("Argon2-Memory")
+                val passes = most("Argon2-Passes")
+                memory <= MAX_ARGON2_KIB && passes <= MAX_ARGON2_WORK / maxOf(memory, 1) && most("Argon2-Parallelism") <= 16
+            }
+            KeyFormat.PKCS8 -> !Pkcs8.isEncrypted(text) || try {
+                val info = Pkcs8.read(text)
+                biggest(info.encryptionAlgorithm) <= MAX_PBKDF2.toBigInteger() && Pkcs8.scrypt(info)?.let(::scryptFits) != false
+            } catch (e: RuntimeException) {
+                throw UnusableKey(UNREADABLE)
+            }
+            else -> true
+        }
+        if (!ok) throw UnusableKey("The key's passphrase settings are too heavy for a phone")
+    }
+
+    /** scrypt takes 128 * r bytes for each of n and p, and goes over n of them p times. */
+    private fun scryptFits(s: Pkcs8.Scrypt): Boolean {
+        val block = s.r * 128.toBigInteger()
+        val kib = 1024.toBigInteger()
+        return block * (s.n + s.p) <= MAX_SCRYPT_KIB.toBigInteger() * kib && block * s.n * s.p <= MAX_SCRYPT_WORK.toBigInteger() * kib
+    }
+
+    /** The biggest number in some ASN.1, which for a key's encryption settings is its iterations. */
+    private fun biggest(e: ASN1Encodable): BigInteger = when (val o = e.toASN1Primitive()) {
+        is ASN1Integer -> o.positiveValue
+        is ASN1Sequence -> o.maxOfOrNull { biggest(it) } ?: BigInteger.ZERO
+        else -> BigInteger.ZERO
     }
 
     /** A key for the forwarded agent, or null if it can't be read without asking for a passphrase. */
@@ -198,6 +346,19 @@ object Keys {
             append("-----END ").append(type).append("-----\n")
         }
     }
+
+    private const val UNREADABLE = "Not a key Whelk can read"
+    private const val MAX_FILE = 64_000
+
+    // Limits on what a key file may ask for. ssh-keygen's default is 24 rounds, puttygen's 8 MiB.
+    private const val MAX_BCRYPT_ROUNDS = 4096
+    private const val MAX_ARGON2_KIB = 128 * 1024L
+    /** Memory in KiB times passes. */
+    private const val MAX_ARGON2_WORK = 2 * 1024 * 1024L
+    private const val MAX_PBKDF2 = 2_000_000
+    /** openssl's default is 16 MiB, once over. */
+    private const val MAX_SCRYPT_KIB = 128 * 1024L
+    private const val MAX_SCRYPT_WORK = 1024 * 1024L
 
     private val config by lazy { DefaultConfig() }
 }

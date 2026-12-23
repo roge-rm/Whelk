@@ -74,6 +74,7 @@ import com.rm.whelk.core.Vault
 import com.rm.whelk.core.newId
 import com.rm.whelk.core.now
 import com.rm.whelk.data.Store
+import com.rm.whelk.data.Sync
 import com.rm.whelk.session.Session
 import com.rm.whelk.session.SessionState
 import com.rm.whelk.session.Sessions
@@ -341,6 +342,7 @@ private fun SessionRow(s: Session, onOpen: () -> Unit) {
 @Composable
 private fun ConnectionRow(c: Connection?, vault: Vault, nav: Nav, onConnect: () -> Unit, onDelete: () -> Unit) {
     var menu by remember { mutableStateOf(false) }
+    val context = LocalContext.current
     val sessions by Sessions.list.collectAsState()
     val subtitle = when {
         c == null || c.type == ConnectionType.LOCAL -> "local"
@@ -390,7 +392,8 @@ private fun ConnectionRow(c: Connection?, vault: Vault, nav: Nav, onConnect: () 
                         }
                         DropdownMenuItem(text = { Text("Duplicate") }, onClick = {
                             menu = false
-                            Store.update { it.put(c.copy(id = newId(), name = if (c.name.isEmpty()) "" else c.name + " copy", lastUsed = 0, updated = now())) }
+                            runCatching { Sync.duplicate(c, c.copy(id = newId(), name = if (c.name.isEmpty()) "" else c.name + " copy", lastUsed = 0, updated = now())) }
+                                .onFailure { android.widget.Toast.makeText(context, "Couldn't duplicate it: ${it.message}", android.widget.Toast.LENGTH_LONG).show() }
                         })
                         if (c.type == ConnectionType.SSH || c.type == ConnectionType.MOSH) {
                             DropdownMenuItem(text = { Text("Browse files") }, onClick = { menu = false; nav.go(Screen.Files(c.id)) })

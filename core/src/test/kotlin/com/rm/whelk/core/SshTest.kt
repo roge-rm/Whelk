@@ -388,4 +388,41 @@ class SshTest {
             }
         }
     }
+
+    @Test
+    fun slowAnswersDontEndTheLogin() {
+        // sshj's own timeout, which the connection has to replace.
+        val config = SshConnection.config(false) as net.schmizz.sshj.DefaultConfig
+        val slow = object : SshPrompter by Prompter() {
+            override fun trustHostKey(check: HostKeyCheck): Boolean {
+                Thread.sleep(1500)
+                return true
+            }
+        }
+        val before = config.timeoutMs
+        config.timeoutMs = 500
+        try {
+            SshConnection(target("pw"), slow, Store()).use { c ->
+                c.connect()
+                assertTrue(c.isConnected)
+            }
+        } finally {
+            config.timeoutMs = before
+        }
+    }
+
+    @Test
+    fun forwardAfterCloseKeepsNoPort() {
+        val c = SshConnection(target("pw"), Prompter(), Store())
+        c.connect()
+        c.close()
+        val port = freePort()
+        assertFailsWith<java.io.IOException> { c.dynamicForward("127.0.0.1", port) }
+        // The port is free once the accepting thread has let go, just after the close.
+        val end = System.currentTimeMillis() + 3000
+        while (runCatching { ServerSocket(port, 1, java.net.InetAddress.getByName("127.0.0.1")).close() }.isFailure) {
+            assertTrue(System.currentTimeMillis() < end, "still bound")
+            Thread.sleep(20)
+        }
+    }
 }

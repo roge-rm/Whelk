@@ -10,10 +10,9 @@ import com.rm.whelk.data.Store
  * The keys a forwarded agent offers: the connection's own identity, and any identity set to be
  * offered to all servers, each if it opens without asking for a passphrase, with its certificate
  * too. The connection's own key asks before each use unless that's off; the others always ask.
- * After [MAX_REFUSALS] refusals the session's agent stops asking and refuses.
+ * After [MAX_REFUSALS] refusals the session's agent stops asking and refuses, reconnects included.
  */
-class PhoneAgent(private val sessionId: Int, private val host: String, private val identityId: String?) : AgentKeys {
-    private var refusals = 0
+class PhoneAgent(private val session: Session, private val host: String, private val identityId: String?) : AgentKeys {
     private val own = HashSet<AgentKey>()
 
     private val loaded: List<AgentKey> by lazy {
@@ -31,10 +30,10 @@ class PhoneAgent(private val sessionId: Int, private val host: String, private v
 
     @Synchronized
     override fun allow(key: AgentKey): Boolean {
-        if (refusals >= MAX_REFUSALS) return false
+        if (session.agentRefusals >= MAX_REFUSALS) return false
         if (key in own && !Settings.value.askBeforeAgent) return true
-        val ok = Prompts.ask(Ask.Confirm(sessionId, "Use ${key.comment}?", "$host wants to sign with this key, through agent forwarding.", "Allow")) == "yes"
-        if (!ok) refusals++
+        val ok = Prompts.ask(Ask.Confirm(session.id, "Use ${key.comment}?", "$host wants to sign with this key, through agent forwarding.", "Allow")) == "yes"
+        if (!ok) session.agentRefusals++
         return ok
     }
 

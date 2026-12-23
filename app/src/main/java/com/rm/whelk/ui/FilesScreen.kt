@@ -84,7 +84,7 @@ private class Remote(private val connectionId: String, private val sessionId: In
             val c = vault.connection(connectionId) ?: throw IllegalStateException("The connection is gone")
             val target = SshTarget.from(vault, c) ?: throw IllegalStateException("The jump hosts go round in a loop")
             com.rm.whelk.data.TeamReview.confirm(promptId, c, vault)
-            SshConnection(target, SessionPrompter(promptId) {}, Store.hostKeys, null, com.rm.whelk.session.SecurityKey.Signer(promptId), com.rm.whelk.session.HardwareKeys::provider).also {
+            SshConnection(target, SessionPrompter(promptId) {}, Store.hostKeys, null, com.rm.whelk.session.SecurityKey.Signer(promptId), { com.rm.whelk.session.HardwareKeys.provider(it, promptId) }).also {
                 own = it
                 it.connect()
             }
@@ -94,7 +94,6 @@ private class Remote(private val connectionId: String, private val sessionId: In
 
     fun close() {
         Prompts.cancel(promptId)
-        com.rm.whelk.session.SecurityKey.cancel(promptId)
         sftp?.close()
         own?.close()
         sftp = null
@@ -261,7 +260,7 @@ fun FilesScreen(nav: Nav, connectionId: String, sessionId: Int?) {
     ) { padding ->
         Column(Modifier.padding(padding).fillMaxSize()) {
             busy?.let { b ->
-                if (progress != null) LinearProgressIndicator(progress = { progress!! }, modifier = Modifier.fillMaxWidth())
+                if (progress != null) LinearProgressIndicator(progress = { progress ?: 0f }, modifier = Modifier.fillMaxWidth())
                 else LinearProgressIndicator(Modifier.fillMaxWidth())
                 Text(b, Modifier.padding(horizontal = 16.dp, vertical = 4.dp), style = MaterialTheme.typography.bodySmall)
             }

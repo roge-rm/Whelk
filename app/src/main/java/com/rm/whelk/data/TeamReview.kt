@@ -4,15 +4,19 @@ import android.content.Context
 import android.content.SharedPreferences
 import com.rm.whelk.core.CancelledException
 import com.rm.whelk.core.Connection
+import com.rm.whelk.core.TeamChange
 import com.rm.whelk.core.Vault
+import com.rm.whelk.core.describeTeamChanges
+import com.rm.whelk.core.teamChanges
 import com.rm.whelk.session.Ask
 import com.rm.whelk.session.Prompts
 
 /**
- * Connections a team file changed in a way that could send your saved login somewhere new. Each
- * asks once before it next connects. Kept on this phone only.
+ * Connections a team file changed in a way that could send your saved login somewhere new or run
+ * something. Each asks once before it next connects. Kept on this phone only.
  */
 object TeamReview {
+    /** Entries are "connection id|change". Ones from before changes were kept are just the id. */
     private const val KEY = "ids"
     private lateinit var prefs: SharedPreferences
 
@@ -20,29 +24,21 @@ object TeamReview {
         prefs = context.getSharedPreferences("team-review", Context.MODE_PRIVATE)
     }
 
-    private fun ids(): Set<String> = prefs.getStringSet(KEY, emptySet()).orEmpty()
+    private fun entries(): Set<String> = prefs.getStringSet(KEY, emptySet()).orEmpty()
 
-    /**
-     * Notes connections in [incoming] that point somewhere new compared with [before]: an existing
-     * one whose host, port, identity, jump host, proxy or agent forwarding changed, or a new one
-     * that uses an identity that was already here.
-     */
-    fun noteChanges(before: Vault, incoming: Vault) {
-        val changed = incoming.connections.filter { c ->
-            if (c.deleted) return@filter false
-            val had = before.connection(c.id)
-            if (had == null) {
-                c.identityId != null && before.identity(c.identityId) != null
-            } else {
-                c.updated > had.updated && (c.host != had.host || c.port != had.port || c.identityId != had.identityId ||
-                    c.viaId != had.viaId || c.proxy != had.proxy || (c.forwardAgent && !had.forwardAgent))
-            }
-        }.map { it.id }
-        if (changed.isNotEmpty()) synchronized(this) { prefs.edit().putStringSet(KEY, ids() + changed).apply() }
+    private fun change(entry: String): Pair<String, TeamChange> {
+        val change = TeamChange.entries.firstOrNull { it.name == entry.substringAfterLast('|', "") }
+        return if (change == null) entry to TeamChange.WHERE else entry.substringBeforeLast('|') to change
+    }
+
+    /** Notes what a team merge changed. Saved before it returns, as the merged vault is saved after. */
+    fun noteChanges(before: Vault, after: Vault) {
+        val changed = teamChanges(before, after).flatMap { (id, changes) -> changes.map { "$id|${it.name}" } }
+        if (changed.isNotEmpty()) synchronized(this) { prefs.edit().putStringSet(KEY, entries() + changed).commit() }
     }
 
     /**
-     * Asks before connecting [connection] if a team file changed it or any jump host on the way.
+     * Asks before using [connection] if a team file changed it or any jump host on the way.
      * Blocks; throws if the user says no.
      */
     fun confirm(promptId: Int, connection: Connection, vault: Vault) {
@@ -55,13 +51,22 @@ object TeamReview {
     }
 
     private fun confirmOne(promptId: Int, connection: Connection, vault: Vault) {
-        if (connection.id !in ids()) return
-        val user = vault.identity(connection.identityId)?.username.orEmpty()
-        val where = (if (user.isEmpty()) "" else "$user@") + connection.host + if (connection.port != 22) ":${connection.port}" else ""
+        val noted = entries().filter { change(it).first == connection.id }.toSet()
+        if (noted.isEmpty()) return
+        val text = describeTeamChanges(noted.map { change(it).second }.toSet(), connection, vault)
         val ok = Prompts.ask(
-            Ask.Confirm(promptId, "Changed by your team", "${connection.title(vault)} now connects to $where. Use your saved login with it?", "Connect", "Cancel"),
+            Ask.Confirm(promptId, "Changed by your team", "${connection.title(vault)}\n$text", "Connect", "Cancel"),
         ) == "yes"
         if (!ok) throw CancelledException()
-        synchronized(this) { prefs.edit().putStringSet(KEY, ids() - connection.id).apply() }
+        // The answer only counts for what was shown. A team may have changed it again meanwhile, and a
+        // session reconnecting has the connection as it was when it opened.
+        synchronized(this) {
+            val current = Store.vault.value
+            if (current.connection(connection.id)?.undated() != connection.undated()) return
+            if (connection.id in teamChanges(vault, current)) return
+            prefs.edit().putStringSet(KEY, entries() - noted).apply()
+        }
     }
+
+    private fun Connection.undated() = copy(lastUsed = 0, updated = 0)
 }

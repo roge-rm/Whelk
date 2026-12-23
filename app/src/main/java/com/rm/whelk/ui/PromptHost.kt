@@ -2,6 +2,8 @@ package com.rm.whelk.ui
 
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -40,7 +42,7 @@ fun PromptHost() {
                 onDismissRequest = { Prompts.answer(p, null) },
                 properties = DialogProperties(dismissOnClickOutside = false),
                 title = { Text(ask.title) },
-                text = { Text(ask.message) },
+                text = { Text(ask.message, Modifier.verticalScroll(rememberScrollState())) },
                 confirmButton = { TextButton(onClick = { Prompts.answer(p, "yes") }) { Text(ask.yes) } },
                 dismissButton = { TextButton(onClick = { Prompts.answer(p, null) }) { Text(ask.no) } },
             )

@@ -1,7 +1,12 @@
 package com.rm.whelk.core
 
+import kotlinx.serialization.EncodeDefault
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonObject
 import java.util.UUID
 
 /**
@@ -42,6 +47,9 @@ data class Vault(
     fun put(c: ColourScheme) = copy(colourSchemes = colourSchemes.upsert(c))
     fun liveColourSchemes() = colourSchemes.filter { !it.deleted }
 
+    /** With a connection marked as used. It isn't an edit, so an old copy doesn't win by it. */
+    fun used(id: String, at: Long) = connection(id)?.let { put(it.copy(lastUsed = at)) } ?: this
+
     fun toJson(): String = json.encodeToString(serializer(), this)
 
     companion object {
@@ -51,7 +59,14 @@ data class Vault(
             prettyPrint = false
         }
 
-        fun fromJson(text: String): Vault = json.decodeFromString(serializer(), text)
+        /** An item with no time counts as the oldest there is, so it can't win over another copy. */
+        fun fromJson(text: String): Vault {
+            val lists = json.parseToJsonElement(text).jsonObject.mapValues { (_, list) ->
+                if (list !is JsonArray) list
+                else JsonArray(list.map { if (it is JsonObject && "updated" !in it) JsonObject(it + ("updated" to JsonPrimitive(0))) else it })
+            }
+            return json.decodeFromJsonElement(serializer(), JsonObject(lists))
+        }
     }
 }
 
@@ -162,7 +177,7 @@ data class Connection(
     val lastUsed: Long = 0,
     /** The proxy password was left on the device that wrote this copy. */
     val secretsKept: Boolean = false,
-    override val updated: Long = now(),
+    @EncodeDefault override val updated: Long = now(),
     override val deleted: Boolean = false,
 ) : Item {
     /** The name shown in lists: the nickname, or user@host. */
@@ -198,7 +213,7 @@ data class Identity(
     val hardwareKey: String? = null,
     /** The password, key and passphrase were left on the device that wrote this copy. */
     val secretsKept: Boolean = false,
-    override val updated: Long = now(),
+    @EncodeDefault override val updated: Long = now(),
     override val deleted: Boolean = false,
 ) : Item {
     fun title(): String = name.ifEmpty { username.ifEmpty { "Identity" } }
@@ -210,7 +225,7 @@ data class Group(
     val name: String = "",
     /** ARGB, or 0 for none. */
     val colour: Long = 0,
-    override val updated: Long = now(),
+    @EncodeDefault override val updated: Long = now(),
     override val deleted: Boolean = false,
 ) : Item
 
@@ -221,7 +236,7 @@ data class Snippet(
     val text: String = "",
     /** Press Enter after typing it. */
     val enter: Boolean = true,
-    override val updated: Long = now(),
+    @EncodeDefault override val updated: Long = now(),
     override val deleted: Boolean = false,
 ) : Item
 
@@ -230,6 +245,13 @@ enum class ForwardKind(val label: String) {
     LOCAL("Local"),
     REMOTE("Remote"),
     DYNAMIC("Dynamic (SOCKS)"),
+}
+
+/** Whether a forward listening on [host] can only be reached from the same device. */
+fun isLoopback(host: String): Boolean {
+    val h = host.trim().removeSurrounding("[", "]")
+    return h.equals("localhost", ignoreCase = true) || h == "::1" || h == "0:0:0:0:0:0:0:1" ||
+        Regex("""127(\.\d{1,3}){3}""").matches(h)
 }
 
 @Serializable
@@ -246,7 +268,7 @@ data class PortForward(
     val destPort: Int = 80,
     /** Start it whenever its connection opens a session. */
     val autoStart: Boolean = false,
-    override val updated: Long = now(),
+    @EncodeDefault override val updated: Long = now(),
     override val deleted: Boolean = false,
 ) : Item {
     fun title(): String = name.ifEmpty { describe() }
@@ -265,7 +287,7 @@ data class KnownHost(
     val keyType: String,
     /** Base64 of the public key blob. */
     val key: String,
-    override val updated: Long = now(),
+    @EncodeDefault override val updated: Long = now(),
     override val deleted: Boolean = false,
 ) : Item {
     companion object {

@@ -11,7 +11,8 @@ import java.util.Locale
 object Placeholders {
     data class Field(val name: String, val default: String)
 
-    private val PATTERN = Regex("""\{\{\s*([A-Za-z0-9_ .-]+?)\s*(?::([^}]*))?}}""")
+    // Android's regex engine needs every brace escaped, even though the JVM's doesn't.
+    private val PATTERN = Regex("""\{\{\s*([A-Za-z0-9_ .-]+?)\s*(?::([^}]*))?\}\}""")
     private val BUILT_IN = setOf("host", "user", "date", "time")
 
     /** The fields to ask for, in order, each once. */

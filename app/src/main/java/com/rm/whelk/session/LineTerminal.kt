@@ -14,9 +14,11 @@ import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
 import android.os.Build
 import androidx.core.content.ContextCompat
+import com.hoho.android.usbserial.driver.SerialTimeoutException
 import com.hoho.android.usbserial.driver.UsbSerialDriver
 import com.hoho.android.usbserial.driver.UsbSerialPort
 import com.hoho.android.usbserial.driver.UsbSerialProber
+import com.rm.whelk.core.CancelledException
 import com.rm.whelk.core.Codec
 import com.rm.whelk.core.ConnectionType
 import com.rm.whelk.core.FlowControl
@@ -24,6 +26,9 @@ import com.rm.whelk.core.LineOutput
 import com.rm.whelk.core.LineSettings
 import com.rm.whelk.core.Parity
 import com.rm.whelk.core.StopBits
+import com.rm.whelk.core.readSome
+import com.rm.whelk.data.Store
+import com.rm.whelk.data.TeamReview
 import com.termux.terminal.StreamSession
 import com.termux.terminal.TerminalSessionClient
 import java.io.Closeable
@@ -48,9 +53,11 @@ class LineTerminal(
 
     override fun connect(columns: Int, rows: Int): Streams {
         val conn = session.connection ?: throw IllegalStateException("No connection")
+        TeamReview.confirm(session.id, conn, Store.vault.value)
+        if (stopped) throw IllegalStateException("Cancelled")
         val (closer, streams) = when (conn.type) {
-            ConnectionType.SERIAL -> Usb.open(context, conn.device, conn.line) { feed(it) }
-            ConnectionType.BLUETOOTH -> Bluetooth.open(context, conn.device) { feed(it) }
+            ConnectionType.SERIAL -> Usb.open(context, conn.device, conn.line, { stopped }) { feed(it) }
+            ConnectionType.BLUETOOTH -> Bluetooth.open(context, conn.device, { link = it; stopped }) { feed(it) }
             else -> {
                 feed("Connecting to ${conn.host}:${conn.port}…")
                 val socket = Socket()
@@ -75,9 +82,11 @@ class LineTerminal(
 
     override fun onFinish() {
         stopped = true
+        Prompts.cancel(session.id)
         val l = link
         Sessions.io.execute { runCatching { l?.close() } }
-        if (l == null) finished("\r\n[Disconnected]")
+        // Closing a Bluetooth socket doesn't always end its connect at once.
+        if (l == null || session.state.value == SessionState.CONNECTING) finished("\r\n[Disconnected]")
     }
 
     override fun onClosed() {
@@ -108,8 +117,11 @@ object Usb {
         return UsbSerialProber.getDefaultProber().findAllDrivers(um).map { Adapter(it) }
     }
 
-    /** Opens the adapter with id [device], or the first one if blank, asking for permission first. */
-    fun open(context: Context, device: String, line: LineSettings, show: (String) -> Unit): Pair<Closeable, StreamSession.Streams> {
+    /**
+     * Opens the adapter with id [device], or the first one if blank, asking for permission first. Gives up
+     * if [stopped] by then, so it doesn't take the adapter from a newer session.
+     */
+    fun open(context: Context, device: String, line: LineSettings, stopped: () -> Boolean, show: (String) -> Unit): Pair<Closeable, StreamSession.Streams> {
         val um = context.getSystemService(UsbManager::class.java) ?: throw IOException("No USB on this device")
         val all = adapters(context)
         val adapter = all.firstOrNull { device.isNotEmpty() && it.id == device } ?: all.firstOrNull { device.isEmpty() }
@@ -118,6 +130,7 @@ object Usb {
         if (!um.hasPermission(adapter.device) && !askPermission(context, um, adapter.device)) {
             throw IOException("Whelk wasn't allowed to use ${adapter.name}")
         }
+        if (stopped()) throw CancelledException()
         val connection = um.openDevice(adapter.device) ?: throw IOException("Couldn't open ${adapter.name}")
         val port = adapter.driver.ports.first()
         try {
@@ -159,7 +172,7 @@ object Usb {
             override fun read(b: ByteArray, off: Int, len: Int): Int {
                 // A timeout of 0 waits until something comes; closing the port ends the wait.
                 val buf = if (off == 0) b else ByteArray(len)
-                val n = port.read(buf, len, 0)
+                val n = readSome { port.read(buf, len, 0) }
                 if (off != 0 && n > 0) System.arraycopy(buf, 0, b, off, n)
                 return n
             }
@@ -167,7 +180,17 @@ object Usb {
         val output = object : OutputStream() {
             override fun write(b: Int) = write(byteArrayOf(b.toByte()), 0, 1)
             override fun write(b: ByteArray, off: Int, len: Int) {
-                port.write(if (off == 0 && len == b.size) b else b.copyOfRange(off, off + len), 2000)
+                // A slow line takes longer than the timeout for a long paste, and flow control can hold it
+                // up, so carry on from where it got to. A closed port throws something else.
+                var sent = 0
+                while (sent < len) {
+                    try {
+                        port.write(b.copyOfRange(off + sent, off + len), 2000)
+                        return
+                    } catch (e: SerialTimeoutException) {
+                        sent += e.bytesTransferred
+                    }
+                }
             }
         }
         return Closeable { runCatching { port.close() } } to StreamSession.Streams(input, output)
@@ -212,8 +235,9 @@ object Bluetooth {
         return adapter.bondedDevices.orEmpty().map { Paired(it.address, it.name ?: it.address) }.sortedBy { it.name.lowercase() }
     }
 
+    /** [trying] gets each socket before it connects, to close it on a cancel, and says whether that's happened. */
     @SuppressLint("MissingPermission")
-    fun open(context: Context, address: String, show: (String) -> Unit): Pair<Closeable, StreamSession.Streams> {
+    fun open(context: Context, address: String, trying: (Closeable) -> Boolean, show: (String) -> Unit): Pair<Closeable, StreamSession.Streams> {
         if (!allowed(context)) throw IOException("Allow Nearby devices for Whelk in the phone's app settings")
         val adapter = context.getSystemService(BluetoothManager::class.java)?.adapter ?: throw IOException("No Bluetooth on this device")
         if (!adapter.isEnabled) throw IOException("Bluetooth is off")
@@ -225,14 +249,18 @@ object Bluetooth {
             { device.createInsecureRfcommSocketToServiceRecord(SPP) },
             // Some modules only answer on channel 1, which needs the hidden method.
             { device.javaClass.getMethod("createRfcommSocket", Int::class.javaPrimitiveType).invoke(device, 1) as BluetoothSocket },
-        ))
+        ), trying)
         return socket to StreamSession.Streams(socket.inputStream, socket.outputStream)
     }
 
-    private fun connect(ways: List<() -> BluetoothSocket>): BluetoothSocket {
+    private fun connect(ways: List<() -> BluetoothSocket>, trying: (Closeable) -> Boolean): BluetoothSocket {
         var last: Exception? = null
         for (way in ways) {
             val s = try { way() } catch (e: Exception) { last = e; continue }
+            if (trying(s)) {
+                runCatching { s.close() }
+                throw CancelledException()
+            }
             try {
                 s.connect()
                 return s

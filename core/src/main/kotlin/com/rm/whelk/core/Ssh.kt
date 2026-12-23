@@ -144,6 +144,8 @@ class SshConnection(
         val c = SSHClient(config(t.compression, t.legacyAlgorithms))
         synchronized(clients) { clients += c }
         c.connectTimeout = 20_000
+        // Questions while logging in hold up sshj's reader, and count towards its timeout.
+        c.transport.timeoutMs = LOGIN_TIMEOUT_MS
         c.addHostKeyVerifier(Verifier(t))
         c.connection.keepAlive.keepAliveInterval = t.keepAlive
         if (parent != null) {
@@ -342,7 +344,12 @@ class SshConnection(
     }
 
     private fun track(c: Closeable): Closeable {
-        synchronized(forwards) { forwards += c }
+        // One started as the connection closed would otherwise keep its port.
+        val late = synchronized(forwards) { if (!closed) forwards += c; closed }
+        if (late) {
+            runCatching { c.close() }
+            throw IOException("Disconnected")
+        }
         return Closeable {
             synchronized(forwards) { forwards -= c }
             c.close()
@@ -358,6 +365,9 @@ class SshConnection(
     }
 
     companion object {
+        /** As long as OpenSSH's server gives a login by default. */
+        private const val LOGIN_TIMEOUT_MS = 120_000
+
         private val PASSWORD_PROMPT = Regex("(?is).*password.*:\\s*")
 
         // sshj's configurations, made once each as building one is slow.

@@ -271,16 +271,16 @@ fun BackupScreen(nav: Nav) {
             text = { Text("${backup.liveConnections().size} connections, ${backup.liveIdentities().size} identities. Add them to what's here, or replace everything?") },
             confirmButton = {
                 TextButton(onClick = {
-                    Store.update { it.merge(backup).withSecretsFrom(it) }
+                    val done = runCatching { Sync.mergeOther { it.merge(backup) } }
                     restored = null
-                    message = "Backup added"
+                    message = if (done.isSuccess) "Backup added" else "Couldn't restore: ${done.exceptionOrNull()?.message}"
                 }) { Text("Add") }
             },
             dismissButton = {
                 TextButton(onClick = {
-                    Store.update { backup.withSecretsFrom(it) }
+                    val done = runCatching { Sync.mergeOther { backup.withSecretsFrom(it) } }
                     restored = null
-                    message = "Backup restored"
+                    message = if (done.isSuccess) "Backup restored" else "Couldn't restore: ${done.exceptionOrNull()?.message}"
                 }) { Text("Replace") }
             },
         )

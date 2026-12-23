@@ -77,7 +77,7 @@ public final class ProcessSession extends TerminalSession {
         mCellWidth = cellWidthPixels;
         mCellHeight = cellHeightPixels;
         if (mPreparer == null) {
-            spawn(mCommand);
+            trySpawn(mCommand);
             return;
         }
         mPreparing = true;
@@ -97,10 +97,19 @@ public final class ProcessSession extends TerminalSession {
                         finished("\r\n[Disconnected]");
                         return;
                     }
-                    spawn(command);
+                    trySpawn(command);
                 }
             }
         }.start();
+    }
+
+    /** Ends the session with a message if there's no pty or process to be had. */
+    private void trySpawn(Command command) {
+        try {
+            spawn(command);
+        } catch (RuntimeException e) {
+            finished("\r\n[" + e.getMessage() + "]");
+        }
     }
 
     private void spawn(Command command) {
