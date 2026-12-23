@@ -28,8 +28,8 @@ android {
         applicationId = "com.rm.whelk"
         minSdk = 27
         targetSdk = 37
-        versionCode = 604
-        versionName = "0.6.4"
+        versionCode = 700
+        versionName = "0.7.0"
     }
 
     signingConfigs {
